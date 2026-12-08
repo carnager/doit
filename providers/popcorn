@@ -25,8 +25,10 @@ to popcorn-mpv's ~/.config/popcorn/mpv.toml.
 Standalone, in a wide window:  popcorn --launch
 """
 
+import collections
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -41,7 +43,11 @@ HOME = os.path.expanduser("~")
 CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or f"{HOME}/.config", "doit", "popcorn.toml")
 LEGACY = os.path.join(os.environ.get("XDG_CONFIG_HOME") or f"{HOME}/.config", "popcorn", "mpv.toml")
 CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or f"{HOME}/.cache", "doit", "popcorn")
+POSTERS = os.path.join(CACHE, "posters")
 SEP = " › "
+THUMB_W = 400       # cached artwork width; the server snaps ?w= to 200/400/800/1280
+WORKERS = 6
+OUT = threading.Lock()  # stdout is written from the main and the background threads
 
 
 # ── server ───────────────────────────────────────────────────────────────────
@@ -227,6 +233,126 @@ def epcode(it):
     return f"S{it.get('seasonNumber') or 0:02}E{it.get('episodeNumber') or 0:02}"
 
 
+# ── artwork cache ────────────────────────────────────────────────────────────
+
+class Artwork:
+    """Lazily downloads artwork from the server into POSTERS.
+
+    get() returns a cached file or queues the download and returns None. Items
+    are built in display order, so each build ends with flush(), which moves
+    that build's missing files to the front of the queue in that order: the
+    view on screen loads first. Every file is requested at most once per run;
+    on_ready is called (debounced) when downloads have arrived.
+    """
+
+    def __init__(self, api, on_ready):
+        self.api, self.on_ready = api, on_ready
+        self.cond = threading.Condition()
+        self.queue = collections.deque()  # keys, next download first
+        self.jobs = {}                    # key -> (url, dest), queued or running
+        self.tried = set()                # keys requested this run, done or failed
+        self.batch = threading.local()    # per-thread list of keys from the current build
+        self.dirty = False
+        self.vips = shutil.which("vipsthumbnail")
+        os.makedirs(POSTERS, exist_ok=True)
+        self.prune()  # before any worker could be writing a .part file
+        for _ in range(WORKERS):
+            threading.Thread(target=self.work, daemon=True).start()
+
+    @staticmethod
+    def path(kind, item_id, mtime):
+        # mtime in the name: a changed image on the server is a new file here
+        return os.path.join(POSTERS, f"{kind}-{item_id}-{mtime or 0}-w{THUMB_W}.jpg")
+
+    def get(self, kind, item_id, mtime, image="poster"):
+        dest = self.path(kind, item_id, mtime)
+        if os.path.exists(dest):
+            return dest
+        key = dest
+        with self.cond:
+            if key in self.tried:
+                return None
+            if key not in self.jobs:
+                self.jobs[key] = (f"/api/items/{item_id}/image/{image}?w={THUMB_W}", dest)
+        if not hasattr(self.batch, "keys"):
+            self.batch.keys = []
+        self.batch.keys.append(key)
+        return None
+
+    def flush(self):
+        keys = getattr(self.batch, "keys", None) or []
+        self.batch.keys = []
+        if not keys:
+            return
+        with self.cond:
+            front = list(dict.fromkeys(k for k in keys if k in self.jobs))
+            first = set(front)
+            self.queue = collections.deque(front + [k for k in self.queue if k not in first])
+            self.cond.notify_all()
+
+    def work(self):
+        while True:
+            with self.cond:
+                while not self.queue:
+                    self.cond.wait()
+                key = self.queue.popleft()
+                if key not in self.jobs or key in self.tried:
+                    continue
+                self.tried.add(key)
+                url, dest = self.jobs[key]
+            ok = self.download(url, dest)
+            with self.cond:
+                self.jobs.pop(key, None)
+                if ok and not self.dirty:
+                    self.dirty = True
+                    threading.Timer(1.5, self.ready).start()
+
+    def ready(self):
+        with self.cond:
+            self.dirty = False
+        self.on_ready()
+
+    def download(self, url, dest):
+        part = dest + ".part"
+        try:
+            data = self.api.call("GET", url, raw=True)
+            with open(part, "wb") as fh:
+                fh.write(data)
+            # An older server ignores ?w= and sends the original (~460 KB on
+            # average): shrink it here if vips is around, else keep it as is.
+            if len(data) > 120_000 and self.vips:
+                small = dest + ".small.jpg"
+                r = subprocess.run([self.vips, part, "--size", f"{THUMB_W}x>", "-o", small + "[Q=82,strip]"],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=30, check=False)
+                if r.returncode == 0 and os.path.exists(small):
+                    os.replace(small, part)
+            os.replace(part, dest)
+            return True
+        except Exception:  # noqa: BLE001 - a missing poster just shows a tile
+            for p in (part, dest + ".small.jpg"):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+            return False
+
+    @staticmethod
+    def prune():
+        """Drop files from older cache layouts (full-size show posters, leftovers)."""
+        suffix = f"-w{THUMB_W}.jpg"
+        try:
+            names = os.listdir(POSTERS)
+        except OSError:
+            return
+        for n in names:
+            if not n.endswith(suffix):
+                try:
+                    os.unlink(os.path.join(POSTERS, n))
+                except OSError:
+                    pass
+
+
 # ── the mode ─────────────────────────────────────────────────────────────────
 
 class Provider:
@@ -235,8 +361,9 @@ class Provider:
         self.lock = threading.Lock()
         self.lib = self.load_cache()  # home, movies, shows, devices, new
         self.view = None
+        self.render = threading.RLock()  # views are drawn from stdin, refresh and artwork threads
         self.show_cache = {}  # show title -> episodes
-        os.makedirs(os.path.join(CACHE, "posters"), exist_ok=True)
+        self.art = Artwork(self.api, self.redraw)
 
     # data
     def load_cache(self):
@@ -293,32 +420,7 @@ class Provider:
             os.replace(tmp, os.path.join(CACHE, "library.json"))
         except OSError:
             pass
-        self.redraw()
-        if self.fetch_show_posters():
-            self.redraw()  # with the posters that just arrived
-
-    def fetch_show_posters(self):
-        """Download missing show posters, 8 at a time. True if any arrived."""
-        from concurrent.futures import ThreadPoolExecutor
-        todo = [s for s in self.lib["shows"] if s.get("posterItemId") and not os.path.exists(self.show_poster_path(s))]
-
-        def one(s):
-            try:
-                data = self.api.call("GET", f"/api/items/{s['posterItemId']}/image/poster", raw=True)
-                tmp = self.show_poster_path(s) + ".tmp"
-                with open(tmp, "wb") as fh:
-                    fh.write(data)
-                os.replace(tmp, self.show_poster_path(s))
-                return True
-            except Exception:  # noqa: BLE001 - a missing poster just shows a tile
-                return False
-
-        with ThreadPoolExecutor(8) as pool:
-            return any(list(pool.map(one, todo)))
-
-    @staticmethod
-    def show_poster_path(s):
-        return os.path.join(CACHE, "posters", f"show-{s.get('posterItemId')}-{s.get('posterMtimeUnix', 0)}.jpg")
+        self.redraw()  # queues the artwork it is missing; arrivals redraw again
 
     def progress(self):
         return {p["itemId"]: p for p in self.lib["home"].get("progress", [])}
@@ -333,8 +435,19 @@ class Provider:
 
     def poster_for_show(self, title):
         s = next((s for s in self.lib["shows"] if s["title"] == title), None)
-        p = self.show_poster_path(s) if s else None
-        return p if p and os.path.exists(p) else "video-x-generic"
+        if not s or not s.get("posterItemId"):
+            return "video-x-generic"
+        return self.art.get("show", s["posterItemId"], s.get("posterMtimeUnix")) or "video-x-generic"
+
+    def artwork(self, it, image="poster"):
+        """The server's copy of an item's poster or backdrop, cached small.
+
+        Only asked for when the item has that image at all: the paths are the
+        server's, so they say whether it exists even where they don't resolve.
+        """
+        if not it.get(image + "Path"):
+            return None
+        return self.art.get(image, it["id"], it.get(image + "MtimeUnix"), image)
 
     # items
     def actions(self, it, prog):
@@ -361,7 +474,7 @@ class Provider:
             bits.append(f"★ {m['rating']:.1f}")
         return {
             "id": f"mv:{m['id']}", "title": m["title"], "subtitle": " · ".join(b for b in bits if b),
-            "icon": self.local(m.get("posterPath")) or "video-x-generic",
+            "icon": self.local(m.get("posterPath")) or self.artwork(m) or "video-x-generic",
             "keywords": [m.get("originalTitle") or "", str(m.get("year") or ""), "movie", *genres(m),
                          *(m.get("directors") if isinstance(m.get("directors"), list) else [m.get("directors") or ""])],
             "progress": self.fraction(prog), "badge": badge, "verb": self.verb(prog),
@@ -383,7 +496,8 @@ class Provider:
         }
         if in_show:
             item.update(title=f"{code} · {name}", subtitle=f"Season {e.get('seasonNumber')} · {status}",
-                        icon=self.local(e.get("backdropPath")) or self.local(e.get("posterPath")) or "video-x-generic")
+                        icon=self.local(e.get("backdropPath")) or self.local(e.get("posterPath"))
+                        or self.artwork(e, "backdrop") or self.poster_for_show(e.get("showTitle")))
         else:
             item.update(title=f"{e.get('showTitle')} · {code}", subtitle=f"{name} · {status}",
                         icon=self.local(e.get("posterPath")) or self.poster_for_show(e.get("showTitle")),
@@ -478,9 +592,10 @@ class Provider:
     # views
     @staticmethod
     def emit(*objs):
-        for o in objs:
-            sys.stdout.write(json.dumps(o, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
+        with OUT:
+            for o in objs:
+                sys.stdout.write(json.dumps(o, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
 
     def which_view(self, q):
         if self.lib:
@@ -490,10 +605,15 @@ class Provider:
         return ("home", None)
 
     def redraw(self, force=True):
-        if self.view is not None:
-            self.show_view(self.view, force)
+        with self.render:
+            if self.view is not None:
+                self.show_view(self.view, force)
 
     def show_view(self, view, force=False):
+        with self.render:
+            self._show_view(view, force)
+
+    def _show_view(self, view, force):
         if view == self.view and not force:
             return  # doit filters within a view
         self.view = view
@@ -502,13 +622,16 @@ class Provider:
             return
         kind, arg = view
         if kind == "home":
+            items = self.home_items()
+            self.art.flush()  # missing artwork, in the order just built
             self.emit({"scope": None}, {"layout": {"columns": "auto", "aspect": 1.5}},
-                      {"placeholder": "Search movies and shows…"}, {"items": self.home_items()})
+                      {"placeholder": "Search movies and shows…"}, {"items": items})
         else:
             try:
                 items = self.show_items(arg)
             except Exception as e:  # noqa: BLE001
                 items = [{"title": "Couldn't load episodes", "subtitle": str(e), "icon": "dialog-error", "sticky": True}]
+            self.art.flush()
             self.emit({"layout": None}, {"scope": {"match": arg + SEP, "label": arg}},
                       {"placeholder": f"Search {arg}…"}, {"items": items})
 
@@ -566,7 +689,7 @@ class Provider:
 
 KEEP = ("id", "kind", "title", "originalTitle", "year", "durationMs", "posterPath", "backdropPath", "genres",
         "directors", "rating", "showTitle", "seasonNumber", "episodeNumber", "episodeTitle", "episodeCount",
-        "seasonCount", "posterItemId", "posterMtimeUnix")
+        "seasonCount", "posterItemId", "posterMtimeUnix", "backdropMtimeUnix")
 
 
 def slim(it):
