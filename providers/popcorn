@@ -26,6 +26,7 @@ Standalone, in a wide window:  popcorn --launch
 """
 
 import collections
+import glob
 import json
 import os
 import shutil
@@ -328,6 +329,7 @@ class Artwork:
                 if r.returncode == 0 and os.path.exists(small):
                     os.replace(small, part)
             os.replace(part, dest)
+            self.drop_older(dest)
             return True
         except Exception:  # noqa: BLE001 - a missing poster just shows a tile
             for p in (part, dest + ".small.jpg"):
@@ -336,6 +338,18 @@ class Artwork:
                 except OSError:
                     pass
             return False
+
+    @staticmethod
+    def drop_older(dest):
+        """A new file for an item replaces the versions with an older mtime."""
+        name = os.path.basename(dest)
+        kind, item_id, _ = name.split("-", 2)
+        for old in glob.glob(os.path.join(glob.escape(POSTERS), f"{kind}-{item_id}-*-w{THUMB_W}.jpg")):
+            if os.path.basename(old) != name:
+                try:
+                    os.unlink(old)
+                except OSError:
+                    pass
 
     @staticmethod
     def prune():
