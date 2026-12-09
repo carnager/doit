@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# doit-plugin = { description = "Calculator, live results as you type", prefix = "=", live = true, icon = "accessories-calculator", default = true }
 """doit live provider: calculator. Enter copies the result.
 
   [[provider]]

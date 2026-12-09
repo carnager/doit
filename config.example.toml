@@ -10,6 +10,9 @@ theme_dark = "midnight"
 # available through their prefix.
 modes = ["apps"]
 
+# Lists every mode with its trigger, and turns modes on and off ("" for none).
+# help_prefix = "?"
+
 # Frecency ranking for launched items.
 frecency = true
 
@@ -32,6 +35,11 @@ frecency = true
 # Providers: `exec` is a shell command. Bare names are looked up in
 # ~/.config/doit/providers, then /usr/lib/doit/providers (the bundled ones,
 # from the package), then $PATH.
+#
+# The bundled ones need no block here: type `?` in the launcher (or run
+# `doit --enable NAME`) to turn them on. A block is for changing a trigger or
+# arguments, or for your own providers. `?` can turn blocks off too; what it
+# turns on and off is kept in ~/.config/doit/plugins.toml.
 
 [[provider]]
 name = "calc"
@@ -75,6 +83,11 @@ prefix = "b "
 name = "weather"
 exec = "weather"            # "weather --imperial" for °F, mph and inches
 prefix = "wx "
+
+[[provider]]
+name = "mirror"
+exec = "mirror"
+prefix = "mi "
 
 [[provider]]
 name = "emoji"

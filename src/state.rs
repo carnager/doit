@@ -3,7 +3,20 @@
 use crate::history::History;
 use crate::item::{Action, Item};
 use crate::matcher::{Hit, Ranker, route, unscope};
+use crate::plugins::{Plugin, show_prefix};
 use crate::providers::{Source, SourceMsg, ToProvider};
+use smithay_client_toolkit::reexports::calloop::channel::Sender;
+
+/// The `?` mode: every mode with its trigger, and plugins to turn on or off.
+pub struct Help {
+    /// Index of its source.
+    pub idx: usize,
+    pub plugins: Vec<Plugin>,
+    /// For starting a plugin that's turned on while open.
+    pub tx: Option<Sender<SourceMsg>>,
+    /// Write changes to plugins.toml (not in tests).
+    pub persist: bool,
+}
 
 pub enum Outcome {
     /// Activate an item (optionally one of its secondary actions).
@@ -72,6 +85,7 @@ pub struct State {
     trail: Vec<Crumb>,
     /// After going back, select this item (by key) once it shows up again.
     restore: Option<String>,
+    pub help: Option<Help>,
 }
 
 /// One step of navigation: the query left, the item selected there, and the
@@ -121,7 +135,156 @@ impl State {
             switcher_moved: false,
             trail: vec![],
             restore: None,
+            help: None,
         }
+    }
+
+    /// Add the `?` mode, routed by `prefix`, listing `plugins` besides the sources.
+    pub fn add_help(&mut self, prefix: &str, plugins: Vec<Plugin>, tx: Option<Sender<SourceMsg>>) {
+        let idx = self.sources.len();
+        let mut s = Source::new("help");
+        s.prefix = Some(prefix.into());
+        s.placeholder = Some("Modes and their triggers…".into());
+        s.done = true;
+        self.sources.push(s);
+        self.active.push(false);
+        self.help = Some(Help { idx, plugins, tx, persist: true });
+        self.refresh_help();
+    }
+
+    fn refresh_help(&mut self) {
+        let Some(h) = &self.help else { return };
+        let mut on = vec![];
+        let mut off = vec![];
+        for (i, s) in self.sources.iter().enumerate() {
+            if i == h.idx || s.off {
+                continue;
+            }
+            let p = h.plugins.iter().find(|p| p.cfg.name == s.name);
+            let mut it = Item::plain(s.name.clone());
+            it.id = Some(format!("mode:{}", s.name));
+            it.subtitle = p.and_then(|p| p.description.clone()).or_else(|| match s.name.as_str() {
+                "apps" => Some("Applications, ranked by use".into()),
+                "run" => Some("Programs on $PATH".into()),
+                _ => None,
+            });
+            it.icon = p.and_then(|p| p.icon.clone()).or_else(|| s.icon.clone()).or_else(|| match s.name.as_str() {
+                "apps" => Some("applications-all".into()),
+                "run" => Some("utilities-terminal".into()),
+                _ => None,
+            });
+            it.badge = Some(s.prefix.as_deref().map_or("always".into(), show_prefix));
+            it.verb = Some("Open".into());
+            if p.is_some() {
+                it.actions.push(Action { title: "Turn off".into(), id: Some("off".into()), subtitle: Some(String::new()), icon: Some("list-remove".into()), ..Default::default() });
+            }
+            on.push(it);
+        }
+        for p in h.plugins.iter().filter(|p| !p.enabled) {
+            let mut it = Item::plain(p.cfg.name.clone());
+            it.id = Some(format!("mode:{}", p.cfg.name));
+            it.subtitle = p.description.clone();
+            it.icon = p.icon.clone();
+            it.badge = Some(match &p.cfg.prefix {
+                Some(pf) => format!("off · {}", show_prefix(pf)),
+                None => "off".into(),
+            });
+            it.verb = Some("Turn on".into());
+            off.push(it);
+        }
+        on.extend(off);
+        let idx = h.idx;
+        on.iter_mut().for_each(|i| i.source = idx);
+        self.on_source(SourceMsg::Replace(idx, on));
+    }
+
+    /// Enter or Tab on a row of the `?` list. True if it was one.
+    fn help_activate(&mut self, idx: usize, action: Option<usize>) -> bool {
+        let Some(h) = &self.help else { return false };
+        let it = &self.items[idx];
+        if it.source != h.idx {
+            return false;
+        }
+        let Some(name) = it.id.as_deref().and_then(|i| i.strip_prefix("mode:")).map(String::from) else { return true };
+        let action = action.and_then(|a| it.actions.get(a)).and_then(|a| a.id.clone());
+        let running = self.sources.iter().position(|s| s.name == name && !s.off);
+        match (action.as_deref(), running) {
+            (Some("off"), Some(i)) => self.turn_off(i),
+            (_, Some(i)) => {
+                let to = self.sources[i].prefix.clone().unwrap_or_default();
+                self.jump(&to);
+            }
+            (_, None) => self.turn_on(&name),
+        }
+        true
+    }
+
+    fn turn_on(&mut self, name: &str) {
+        let Some(h) = &mut self.help else { return };
+        let Some(p) = h.plugins.iter_mut().find(|p| p.cfg.name == name) else { return };
+        if h.persist
+            && let Err(e) = crate::plugins::set_enabled(name, true)
+        {
+            self.message = Some(format!("{e:#}"));
+        }
+        p.enabled = true;
+        let cfg = p.cfg.clone();
+        let tx = h.tx.clone();
+        let idx = match self.sources.iter().position(|s| s.name == name) {
+            Some(i) => i,
+            None => {
+                self.sources.push(Source::new(name));
+                self.active.push(false);
+                self.sources.len() - 1
+            }
+        };
+        let s = &mut self.sources[idx];
+        s.off = false;
+        s.done = false;
+        s.prefix = cfg.prefix.clone();
+        s.live = cfg.live;
+        s.icon = cfg.icon.clone();
+        if let Some(tx) = tx {
+            let (qtx, worker) = crate::providers::script::spawn(&cfg.exec, tx, idx);
+            s.query_tx = Some(qtx);
+            s.worker = worker;
+        }
+        self.on_source(SourceMsg::Replace(idx, vec![]));
+        self.refresh_help();
+        match cfg.prefix {
+            Some(pf) => self.jump(&pf),
+            None => self.dirty = true,
+        }
+    }
+
+    fn turn_off(&mut self, idx: usize) {
+        let name = self.sources[idx].name.clone();
+        if self.help.as_ref().is_some_and(|h| h.persist)
+            && let Err(e) = crate::plugins::set_enabled(&name, false)
+        {
+            self.message = Some(format!("{e:#}"));
+        }
+        if let Some(p) = self.help.as_mut().and_then(|h| h.plugins.iter_mut().find(|p| p.cfg.name == name)) {
+            p.enabled = false;
+        }
+        let s = &mut self.sources[idx];
+        s.off = true;
+        s.query_tx = None; // the provider gets EOF and ends on its own
+        s.worker = None;
+        self.on_source(SourceMsg::Replace(idx, vec![]));
+        self.refresh_help();
+        self.view = View::List;
+    }
+
+    /// Replace the whole query (a different mode), remembered for going back.
+    fn jump(&mut self, to: &str) {
+        let selected = self.selected_item().map(|it| it.key().to_string());
+        self.trail.push(Crumb { from: std::mem::take(&mut self.query), selected, to: to.to_string() });
+        self.restore = None;
+        self.query = to.to_string();
+        self.cursor = self.query.len();
+        self.view = View::List;
+        self.edited();
     }
 
     pub fn on_source(&mut self, msg: SourceMsg) {
@@ -601,6 +764,9 @@ impl State {
     /// Activations doit handles without exiting: drill-down, keep-open items,
     /// and items whose provider wants its activations back. True if handled.
     fn intercept(&mut self, idx: usize, action: Option<usize>) -> bool {
+        if self.help_activate(idx, action) {
+            return true;
+        }
         let it = &self.items[idx];
         let act = action.and_then(|a| it.actions.get(a));
         if let Some(q) = act.map_or(it.set_query.clone(), |a| a.set_query.clone()) {
@@ -709,7 +875,9 @@ impl State {
     /// Free-form input makes sense unless the provider in charge handles
     /// its own activations.
     pub fn custom_allowed(&self) -> bool {
-        self.allow_custom && !self.sole_source().is_some_and(|s| s.activations)
+        let help = self.help.as_ref().map(|h| h.idx);
+        self.allow_custom
+            && !self.sole_source().is_some_and(|s| s.activations || help.is_some_and(|h| std::ptr::eq(s, &self.sources[h])))
     }
 
     pub fn accept_custom(&mut self) {
@@ -858,6 +1026,45 @@ mod tests {
         done(&mut st);
         st.rank_if_needed();
         assert!(matches!(st.outcome, Some(Outcome::Item { .. })));
+    }
+
+    #[test]
+    fn help_turns_plugins_on_and_off() {
+        use crate::config::ProviderConfig;
+        let mut st = state();
+        let plugin = |name: &str, prefix: &str, enabled| Plugin {
+            cfg: ProviderConfig { name: name.into(), exec: "true".into(), prefix: Some(prefix.into()), live: false, default: false, icon: None, description: None },
+            description: None,
+            icon: None,
+            enabled,
+        };
+        st.add_help("?", vec![plugin("calc", "=", true), plugin("weather", "wx ", false)], None);
+        st.help.as_mut().unwrap().persist = false;
+        st.insert("?");
+        st.rank_if_needed();
+        let titles: Vec<_> = st.hits.iter().map(|h| st.items[h.idx].title.as_str()).collect();
+        assert_eq!(titles, ["apps", "calc", "weather"], "on first, then off");
+        assert!(!st.custom_allowed());
+
+        st.move_sel(2, false);
+        st.accept(); // turn weather on: it becomes a mode, and we're in it
+        assert!(st.outcome.is_none());
+        assert_eq!(st.query, "wx ");
+        st.rank_if_needed();
+        assert_eq!(st.routed_source().unwrap().name, "weather");
+        st.left(false); // back to the list
+        assert_eq!(st.query, "?");
+
+        st.rank_if_needed();
+        let calc = st.hits.iter().position(|h| st.items[h.idx].title == "calc").unwrap();
+        st.selected = calc;
+        st.toggle_actions();
+        st.move_sel(1, false);
+        st.accept(); // Turn off
+        assert_eq!(st.query, "?");
+        st.query = "=1".into();
+        st.rank_if_needed();
+        assert!(st.routed_source().is_none(), "calc no longer routes");
     }
 
     #[test]

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# doit-plugin = { description = "Capture and tick off Jot notes", prefix = "j ", icon = "accessories-text-editor" }
 """doit mode for Jot, the self-hosted notes and todos.
 
   Type to capture: the first row adds what you typed, read the way Jot reads

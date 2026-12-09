@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+# doit-plugin = { description = "Mirror a screen onto an external monitor", prefix = "mi ", icon = "video-display", default = true }
+"""doit mode for mirroring a screen onto an external monitor with wl-mirror.
+
+  Each external monitor gets a row: Enter mirrors the laptop panel (or, with
+  no panel, the focused screen) onto it, fullscreen. Tab mirrors another
+  screen instead. While wl-mirror runs, the first row stops it.
+
+Outputs come from niri, sway or Hyprland over their own IPC, else from
+wlr-randr. A connected monitor the compositor has turned off can be turned on
+from here (niri and sway).
+"""
+import json, os, re, shlex, shutil, subprocess, sys
+
+INTERNAL = re.compile(r"^(eDP|LVDS|DSI)", re.I)
+
+
+def run_json(*argv):
+    try:
+        out = subprocess.run(argv, capture_output=True, text=True, timeout=3)
+        return json.loads(out.stdout) if out.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def output(name, make="", model="", on=True, w=0, h=0, focused=False):
+    return {"name": name, "desc": " ".join(p for p in (make, model) if p and p != "Unknown"),
+            "on": on, "w": w, "h": h, "focused": focused}
+
+
+def niri():
+    outs = run_json("niri", "msg", "--json", "outputs")
+    if outs is None:
+        return None, None
+    focused = (run_json("niri", "msg", "--json", "focused-output") or {}).get("name")
+    res = []
+    for o in outs.values():
+        mode = None
+        if o.get("current_mode") is not None:
+            mode = o["modes"][o["current_mode"]]
+        res.append(output(o["name"], o.get("make", ""), o.get("model", ""), o.get("logical") is not None,
+                          mode["width"] if mode else 0, mode["height"] if mode else 0, o["name"] == focused))
+    return res, lambda n: f"niri msg output {shlex.quote(n)} on"
+
+
+def sway():
+    outs = run_json("swaymsg", "-t", "get_outputs", "-r")
+    if outs is None:
+        return None, None
+    res = [output(o["name"], o.get("make", ""), o.get("model", ""), o.get("active", False),
+                  (o.get("current_mode") or {}).get("width", 0), (o.get("current_mode") or {}).get("height", 0),
+                  o.get("focused", False)) for o in outs]
+    return res, lambda n: f"swaymsg output {shlex.quote(n)} enable"
+
+
+def hyprland():
+    outs = run_json("hyprctl", "monitors", "all", "-j")
+    if outs is None:
+        return None, None
+    return [output(o["name"], o.get("make", ""), o.get("model", ""), not o.get("disabled", False),
+                   o.get("width", 0), o.get("height", 0), o.get("focused", False)) for o in outs], None
+
+
+def wlr_randr():
+    outs = run_json("wlr-randr", "--json")
+    if outs is None:
+        return None, None
+    res = []
+    for o in outs:
+        cur = next((m for m in o.get("modes", []) if m.get("current")), {})
+        res.append(output(o["name"], o.get("make", ""), o.get("model", ""), o.get("enabled", False),
+                          cur.get("width", 0), cur.get("height", 0)))
+    return res, None
+
+
+def outputs():
+    order = []
+    if os.environ.get("NIRI_SOCKET"):
+        order.append(niri)
+    if os.environ.get("SWAYSOCK"):
+        order.append(sway)
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        order.append(hyprland)
+    order.append(wlr_randr)
+    for f in order:
+        res, enable = f()
+        if res is not None:
+            return res, enable
+    return [], None
+
+
+def label(o):
+    size = f"{o['w']}×{o['h']}" if o["w"] else ""
+    return " · ".join(p for p in (o["desc"], size) if p)
+
+
+def mirror_cmd(src, dst):
+    # One mirror at a time: replace any that is already running.
+    return f"pkill -x wl-mirror; exec wl-mirror --fullscreen-output {shlex.quote(dst)} {shlex.quote(src)}"
+
+
+def items():
+    if not shutil.which("wl-mirror"):
+        return [{"title": "wl-mirror is not installed", "subtitle": "It does the mirroring: pacman -S wl-mirror",
+                 "icon": "dialog-warning"}]
+    outs, enable = outputs()
+    on = [o for o in outs if o["on"]]
+    internal = [o for o in on if INTERNAL.match(o["name"])]
+    source = (internal or [o for o in on if o["focused"]] or on or [None])[0]
+    res = []
+    if subprocess.run(["pgrep", "-x", "wl-mirror"], capture_output=True).returncode == 0:
+        res.append({"id": "stop", "title": "Stop mirroring", "icon": "process-stop",
+                    "exec": "pkill -x wl-mirror", "keywords": ["off", "end"]})
+    for o in outs:
+        if source and o["name"] == source["name"]:
+            continue
+        if INTERNAL.match(o["name"]) and internal:
+            continue  # a second panel isn't an external monitor
+        if not o["on"]:
+            if enable:
+                res.append({"id": f"on:{o['name']}", "title": f"Turn on {o['name']}",
+                            "subtitle": " · ".join(p for p in (o["desc"], "connected, but off") if p),
+                            "icon": "video-display", "exec": enable(o["name"]), "badge": "off"})
+            continue
+        others = [s for s in on if s["name"] != o["name"] and s["name"] != source["name"]]
+        res.append({
+            "id": f"mirror:{o['name']}",
+            "title": f"Mirror {source['name']} on {o['name']}",
+            "subtitle": label(o),
+            "icon": "video-display",
+            "verb": "Mirror",
+            "keywords": [o["desc"], "external", "projector", "beamer", "presentation"],
+            "exec": mirror_cmd(source["name"], o["name"]),
+            "actions": [{"title": f"Mirror {s['name']} instead", "subtitle": label(s),
+                         "icon": "video-display", "exec": mirror_cmd(s["name"], o["name"])} for s in others],
+        })
+    if not any(i["id"].startswith(("mirror:", "on:")) for i in res):
+        res.append({"title": "No external monitor", "subtitle": "Connect one, then open this again",
+                    "icon": "video-display"})
+    return res
+
+
+for it in items():
+    sys.stdout.write(json.dumps(it) + "\n")

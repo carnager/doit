@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# doit-plugin = { description = "Movies and shows from Popcorn", prefix = "v ", icon = "video-x-generic" }
 """doit mode for a Cinnamon (Popcorn) media server.
 
   popcorn               the poster grid: continue watching first, then new

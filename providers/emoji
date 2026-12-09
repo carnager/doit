@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# doit-plugin = { description = "Emoji in your language, typed or copied", prefix = ":", icon = "face-smile", default = true }
 """doit emoji picker.
 
 Every emoji from Unicode's own list, named and searchable in your language

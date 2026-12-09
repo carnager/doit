@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# doit-plugin = { description = "Weather now, hourly and for ten days", prefix = "wx ", icon = "weather-few-clouds" }
 """doit mode for the weather, from the open Open-Meteo API (no key needed).
 
   empty query           favorite places with the weather right now

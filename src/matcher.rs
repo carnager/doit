@@ -24,7 +24,8 @@ pub struct Hit {
 /// Which sources a query targets, and the query with any prefix stripped.
 pub fn route<'q>(sources: &[Source], query: &'q str) -> (Vec<bool>, &'q str) {
     for (i, s) in sources.iter().enumerate() {
-        if let Some(p) = &s.prefix
+        if !s.off
+            && let Some(p) = &s.prefix
             && !p.is_empty()
             && let Some(rest) = query.strip_prefix(p.as_str())
         {
@@ -33,7 +34,7 @@ pub fn route<'q>(sources: &[Source], query: &'q str) -> (Vec<bool>, &'q str) {
             return (mask, rest.trim_start());
         }
     }
-    (sources.iter().map(|s| s.prefix.is_none()).collect(), query)
+    (sources.iter().map(|s| s.prefix.is_none() && !s.off).collect(), query)
 }
 
 /// The routed query with the sole active source's scope (a drilled-in view,

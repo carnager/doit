@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# doit-plugin = { name = "windows", description = "niri windows, live", prefix = "w ", icon = "preferences-system-windows" }
 """doit window switcher for niri.
 
 Talks to niri's IPC socket directly: the list is live (windows opening,

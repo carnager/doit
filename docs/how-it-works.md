@@ -31,7 +31,8 @@ Plain lines still work, so it's a drop-in dmenu.
   keystroke as JSON and answers with items: calculators, window switchers,
   web search, clipboard history, password stores…
 - **Prefix routing.** Type `=` for calc or `!` for the power menu. The prefix
-  turns into a pill; backspace on the pill leaves the mode.
+  turns into a pill; backspace on the pill leaves the mode. `?` lists every
+  mode with its trigger.
 - **Actions.** <kbd>Tab</kbd> or <kbd>→</kbd> opens secondary actions
   (e.g. *Close window*, desktop-file actions like *New private window*).
 - **Themeable.** Layered TOML themes. Ships with `midnight` (default),
@@ -85,6 +86,8 @@ doit -f json < items.jsonl   # get the full item back as JSON
 | `-s, --select TITLE` | preselect an item |
 | `--message TEXT` | a line in the footer |
 | `--switcher [prev]` | Alt+Tab style: Tab cycles, releasing the held modifier accepts, the second item starts selected; launching it again while open moves the selection instead of closing |
+| `--plugins` | every mode with its trigger, on or off |
+| `--enable NAME`, `--disable NAME` | turn a mode on or off (what `?` does) |
 | `--list-themes`, `--dump-theme` | |
 
 Exit status: `0` selected, `1` cancelled, `2` error, `10`–`18` when accepted
@@ -177,7 +180,45 @@ Static providers can just print items and exit. Live providers set
 does the matching.
 
 Examples in [`providers/`](../providers): `calc` (live), `niri-windows` (live, Alt+Tab), `power`,
-`emoji`, `melody`, `popcorn`, `jot`, `bahn` and `weather`.
+`emoji`, `melody`, `popcorn`, `jot`, `bahn`, `weather` and `mirror`.
+
+### Plugins: turning modes on
+
+A provider can describe itself, and then it needs no `[[provider]]` block.
+One line near the top of the file (any comment-`#` language) does it:
+
+```sh
+# doit-plugin = { description = "Calculator", prefix = "=", live = true, icon = "accessories-calculator", default = true }
+```
+
+`name` (defaults to the file name), `description`, `prefix`, `live`, `icon`
+(for the `?` list) and `default` (on until turned off) are all optional. doit
+looks for them in `~/.config/doit/providers` (yours win) and
+`/usr/lib/doit/providers`.
+
+Type `?` to see them all, with their triggers. Enter on a mode opens it (← goes
+back to the list); Enter on one that's off turns it on and opens it; Tab on
+one that's on offers *Turn off*. The choice is kept in
+`~/.config/doit/plugins.toml`, which doit writes. It applies to `[[provider]]`
+blocks as well, so those can be turned off without deleting them. From a
+shell: `doit --plugins`, `doit --enable weather`, `doit --disable power`.
+`help_prefix` in config.toml moves `?`; `""` turns it off.
+
+### mirror
+
+Mirrors a screen onto an external monitor with
+[wl-mirror](https://github.com/Ferdi265/wl-mirror). Prefix `mi `:
+
+- **Each external monitor** is a row: Enter shows the laptop panel on it,
+  fullscreen (without a panel, the focused screen). **Tab** mirrors another
+  screen instead.
+- **Stop mirroring** is the first row while wl-mirror runs. Starting another
+  mirror replaces the running one.
+- A monitor that's connected but turned off can be **turned on** from here
+  (niri and sway).
+
+Outputs come from niri, sway or Hyprland over their IPC, otherwise from
+`wlr-randr`.
 
 ### niri-windows
 
@@ -331,6 +372,7 @@ needed. Prefix `wx `:
 ```toml
 theme = "midnight"
 modes = ["apps"]
+help_prefix = "?"
 
 [[provider]]
 name = "calc"

@@ -53,11 +53,13 @@ pub struct Source {
     pub grid: Option<(usize, f32)>,
     pub message: Option<String>,
     pub done: bool,
+    /// Turned off while open: never routed to, its items hidden.
+    pub off: bool,
 }
 
 impl Source {
     pub fn new(name: impl Into<String>) -> Source {
-        Source { name: name.into(), prefix: None, live: false, icon: None, placeholder: None, prompt: None, query_tx: None, worker: None, activations: false, scope: None, grid: None, message: None, done: false }
+        Source { name: name.into(), prefix: None, live: false, icon: None, placeholder: None, prompt: None, query_tx: None, worker: None, activations: false, scope: None, grid: None, message: None, done: false, off: false }
     }
 }
 

@@ -27,7 +27,10 @@ COSMIC, …).
 
 ## Modes
 
-Type a prefix to switch mode; backspace leaves it.
+Type a prefix to switch mode; backspace leaves it. **`?` lists every mode
+with its trigger**, and turns modes on and off: Enter on one that's off turns
+it on, Tab on one that's on turns it off. No config file to edit;
+`doit --plugins`, `--enable NAME` and `--disable NAME` do the same from a shell.
 
 | prefix | mode | |
 |---|---|---|
@@ -41,14 +44,16 @@ Type a prefix to switch mode; backspace leaves it.
 | `j ` | jot | capture and tick off [Jot](https://github.com/carnager/jot) notes |
 | `b ` | bahn | train connections and departures from [Transitous](https://transitous.org) |
 | `wx ` | weather | now, hourly and ten days from [Open-Meteo](https://open-meteo.com) |
+| `mi ` | mirror | mirror your screen onto an external monitor with [wl-mirror](https://github.com/Ferdi265/wl-mirror) |
+| `?` | help | every mode and its trigger; turn modes on and off |
 
 <img src="docs/emoji.png" width="60%">
 
-The modes live in [`providers/`](providers). To turn them on, start from the
-example config; from a checkout, copy the providers too:
+The modes live in [`providers/`](providers). calc, emoji, power and mirror are
+on from the start; the others are a `?` away. From a checkout, copy the
+providers where doit finds them:
 
 ```sh
-cp config.example.toml ~/.config/doit/config.toml
 mkdir -p ~/.config/doit/providers && cp providers/* ~/.config/doit/providers/
 ```
 

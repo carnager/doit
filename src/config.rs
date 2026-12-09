@@ -197,6 +197,9 @@ pub struct ProviderConfig {
     pub default: bool,
     #[serde(default)]
     pub icon: Option<String>,
+    /// One line for the `?` list.
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -213,6 +216,8 @@ pub struct Config {
     /// Command prefix used to launch apps, e.g. ["niri", "msg", "action", "spawn", "--"].
     pub launch_prefix: Vec<String>,
     pub frecency: bool,
+    /// Trigger for the list of modes and their triggers; "" for none.
+    pub help_prefix: String,
     #[serde(rename = "provider")]
     pub providers: Vec<ProviderConfig>,
     #[serde(skip)]
@@ -229,6 +234,7 @@ impl Default for Config {
             terminal: None,
             launch_prefix: vec![],
             frecency: true,
+            help_prefix: "?".into(),
             providers: vec![],
             theme: Theme::default(),
         }

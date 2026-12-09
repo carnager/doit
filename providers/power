@@ -1,4 +1,5 @@
 #!/bin/sh
+# doit-plugin = { description = "Lock, suspend, log out, reboot, shut down", prefix = "!", icon = "system-shutdown", default = true }
 # doit provider: session/power menu (static, structured items).
 #   [[provider]]
 #   name = "power"

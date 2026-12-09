@@ -7,6 +7,7 @@ mod icons;
 mod instance;
 mod item;
 mod matcher;
+mod plugins;
 mod providers;
 mod render;
 mod state;
@@ -85,6 +86,15 @@ struct Cli {
     /// Width in logical pixels (overrides theme).
     #[arg(short, long)]
     width: Option<u32>,
+    /// List every mode and plugin with its trigger, and whether it's on.
+    #[arg(long)]
+    plugins: bool,
+    /// Turn a plugin on (also: `?` in the launcher).
+    #[arg(long, value_name = "NAME")]
+    enable: Option<String>,
+    /// Turn a plugin off.
+    #[arg(long, value_name = "NAME")]
+    disable: Option<String>,
     /// List built-in themes and exit.
     #[arg(long)]
     list_themes: bool,
@@ -102,6 +112,9 @@ struct Cli {
 const AFTER_HELP: &str = "\
 Exit status: 0 on selection, 1 when cancelled, 2 on error,
 10–18 when accepted with Alt+1…9 (the selection is printed, not run).
+
+Type ? in the launcher for every mode and its trigger, and to turn
+plugins on or off.
 
 Examples:
   doit                          launch applications
@@ -153,6 +166,23 @@ fn real_main() -> Result<ExitCode> {
     let mut cfg = Config::load(cli.theme.as_deref())?;
     if cli.dump_theme {
         println!("{}", config::dump_theme(&cfg.theme));
+        return Ok(ExitCode::SUCCESS);
+    }
+    let catalog = plugins::catalog(&cfg.providers);
+    if cli.plugins {
+        let w = catalog.iter().map(|p| p.cfg.name.chars().count()).max().unwrap_or(0);
+        for p in &catalog {
+            let trigger = p.cfg.prefix.as_deref().map_or("".into(), plugins::show_prefix);
+            let state = if p.enabled { "on " } else { "off" };
+            println!("{state}  {:<w$}  {trigger:<4}  {}", p.cfg.name, p.description.as_deref().unwrap_or(""));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some((name, on)) = cli.enable.as_ref().map(|n| (n, true)).or(cli.disable.as_ref().map(|n| (n, false))) {
+        if !catalog.iter().any(|p| &p.cfg.name == name) {
+            bail!("no plugin named '{name}' (doit --plugins lists them)");
+        }
+        plugins::set_enabled(name, on)?;
         return Ok(ExitCode::SUCCESS);
     }
     if let Some(l) = cli.lines {
@@ -207,7 +237,9 @@ fn real_main() -> Result<ExitCode> {
         vec![]
     } else if cli.modes.is_empty() {
         let mut m = cfg.modes.clone();
-        m.extend(cfg.providers.iter().filter(|p| p.default || p.prefix.is_some()).map(|p| p.name.clone()));
+        m.extend(
+            catalog.iter().filter(|p| p.enabled && (p.cfg.default || p.cfg.prefix.is_some())).map(|p| p.cfg.name.clone()),
+        );
         m
     } else {
         cli.modes.clone()
@@ -238,8 +270,8 @@ fn real_main() -> Result<ExitCode> {
                 sources.push(s);
             }
             name => {
-                let Some(p) = cfg.providers.iter().find(|p| p.name == name) else {
-                    bail!("unknown mode '{name}' (define it as [[provider]] in config.toml)");
+                let Some(p) = catalog.iter().map(|p| &p.cfg).find(|p| p.name == name) else {
+                    bail!("unknown mode '{name}' (doit --plugins lists them)");
                 };
                 let mut s = Source::new(p.name.clone());
                 s.prefix = if modes.len() > 1 { p.prefix.clone() } else { None };
@@ -263,6 +295,9 @@ fn real_main() -> Result<ExitCode> {
     if sources.is_empty() {
         bail!("no modes selected");
     }
+    // The launcher itself (not a script's list) gets `?`: every mode, its trigger.
+    let help = !dmenu && cli.modes.is_empty() && cli.provider.is_empty() && cli.switcher.is_none() && !cfg.help_prefix.is_empty();
+    let help_tx = help.then(|| tx.clone());
     drop(tx);
 
     let history = match (&cli.history, dmenu, cfg.frecency) {
@@ -272,9 +307,12 @@ fn real_main() -> Result<ExitCode> {
     };
 
     let mut st = State::new(sources, history, cfg.theme.rows);
+    if help {
+        st.add_help(&cfg.help_prefix, catalog.clone(), help_tx);
+    }
     // Free-form input is meaningful for dmenu/scripts, not for launching apps.
     st.allow_custom = !cli.no_custom
-        && (dmenu || !cli.provider.is_empty() || !cfg.providers.is_empty() && modes.iter().any(|m| m != "apps" && m != "run"));
+        && (dmenu || !cli.provider.is_empty() || catalog.iter().any(|p| p.enabled) && modes.iter().any(|m| m != "apps" && m != "run"));
     st.multi = cli.multi;
     st.password = cli.password;
     st.auto_select = cli.auto_select;

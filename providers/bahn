@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# doit-plugin = { description = "Train connections and departures", prefix = "b ", icon = "train" }
 """doit mode for train connections and departures, using the open Transitous API.
 
   empty query           bookmarked routes with their next train, then favorite

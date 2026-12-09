@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# doit-plugin = { description = "A remote for Melody", prefix = "m ", live = true, icon = "multimedia-audio-player" }
 """doit mode for Melody (https://github.com/carnager/melody).
 
 Talks to melodyd directly (newline-delimited JSON-RPC), no melody-cli.
