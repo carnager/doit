@@ -291,11 +291,25 @@ impl State {
         match msg {
             SourceMsg::Append(mut v) => self.items.append(&mut v),
             SourceMsg::Replace(src, v) => {
+                // A live update can move or remove the row under an open
+                // action menu. Never let Enter act on its replacement.
+                let menu = match self.view {
+                    View::Actions { item, selected } => {
+                        let it = &self.items[item];
+                        Some((it.source, it.key().to_owned(), selected, it.actions.clone()))
+                    }
+                    View::List => None,
+                };
                 // Marks are item indices; keep them valid across the shuffle.
                 let marked: Vec<(usize, String)> =
                     self.marked.iter().map(|&m| (self.items[m].source, self.items[m].key().to_string())).collect();
                 self.items.retain(|i| i.source != src);
                 self.items.extend(v);
+                if let Some((source, key, selected, actions)) = menu {
+                    self.view = self.items.iter()
+                        .position(|it| it.source == source && it.key() == key && it.actions == actions)
+                        .map_or(View::List, |item| View::Actions { item, selected });
+                }
                 self.marked = marked
                     .iter()
                     .filter_map(|(s, k)| self.items.iter().position(|i| i.source == *s && i.key() == k))
@@ -444,7 +458,7 @@ impl State {
         self.hits = self.ranker.rank(&self.items, &self.sources, &self.active, &self.history);
         // Keep the selection on the same item while results stream in.
         self.selected = prev
-            .and_then(|p| self.hits.iter().take(self.page() * 4).position(|h| h.idx == p))
+            .and_then(|p| self.hits.iter().position(|h| h.idx == p))
             .filter(|_| !self.query_changed)
             .unwrap_or(0);
         self.query_changed = false;
@@ -957,6 +971,23 @@ mod tests {
         for i in 0..st.sources.len() {
             st.on_source(SourceMsg::Done(i));
         }
+    }
+
+    #[test]
+    fn live_updates_keep_the_menu_on_its_item() {
+        let mut st = state();
+        let mut track = Item::plain("Track");
+        track.actions.push(Action { title: "Remove".into(), ..Default::default() });
+        st.on_source(SourceMsg::Replace(0, vec![track.clone()]));
+        st.rank_if_needed();
+        st.toggle_actions();
+        st.move_sel(1, false);
+        st.on_source(SourceMsg::Replace(0, vec![Item::plain("New"), track]));
+        st.rank_if_needed();
+        assert!(matches!(st.view, View::Actions { item: 1, selected: 1 }));
+        st.on_source(SourceMsg::Replace(0, vec![]));
+        st.rank_if_needed();
+        assert!(matches!(st.view, View::List));
     }
 
     #[test]

@@ -39,7 +39,7 @@ it on, Tab on one that's on turns it off. No config file to edit;
 | `:` | emoji | in your language; `:smile :tada :rocket` types several |
 | `!` | power | lock, suspend, reboot, … |
 | `w ` | niri windows | live window list, also as Alt+Tab |
-| `m ` | melody | a remote for [Melody](https://github.com/carnager/melody) |
+| `m ` | melody | search [Melody](https://github.com/carnager/melody), browse albums and playlists, control playback and edit the queue |
 | `v ` | popcorn | a poster grid for [Popcorn](https://github.com/carnager/cinnamon) |
 | `j ` | jot | capture and tick off [Jot](https://github.com/carnager/jot) notes |
 | `b ` | bahn | train connections and departures from [Transitous](https://transitous.org) |

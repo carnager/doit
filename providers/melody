@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-# doit-plugin = { description = "A remote for Melody", prefix = "m ", live = true, icon = "multimedia-audio-player" }
+# doit-plugin = { description = "Browse and control Melody", prefix = "m ", live = true, icon = "multimedia-audio-player" }
 """doit mode for Melody (https://github.com/carnager/melody).
 
 Talks to melodyd directly (newline-delimited JSON-RPC), no melody-cli.
 
-  Empty query   now playing (with cover) and transport controls, the
-                speaker in use, the newest albums
-  words         commands, albums, artists and tracks, live, with covers
-  artist:NAME   that artist's albums, and shuffling all of them
+  Empty query   live playback, queue, playlists, discovery and controls
+  words         albums, artists, tracks, playlists, speakers and commands
+  artist:NAME   browse albums and shuffle the artist
+  queue         play, move and remove tracks (also: up next)
+  playlists     working, saved and dynamic playlists
+  discover      new, recently played, highly rated and random music
+  favorites     your favourite tracks
   speakers      where to play
+  vol 40        set volume
   rate 4.5      rate the playing track in stars (rate album 4: its album)
 
-  Enter         play (an album; a track plays its album from there)
-  Tab           add to queue · add to Up Next · rate
-  Controls stay open, like a remote.
+  Enter plays search results and opens albums in a grid. Tab for other
+  actions. Type to filter a view, Left to go back.
 
 Engine: --server HOST:PORT | --local, else $MELODY_SERVER, else this
 computer's socket. Password: --password-file, $MELODY_PASSWORD,
@@ -36,11 +39,13 @@ import random
 import socket
 import sys
 import threading
+import time
 import uuid
 
-COVER_PX = 128
+COVER_PX = 256
 CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "doit", "melody")
 ALBUMS, ARTISTS, TRACKS = 8, 3, 8
+PAGE = 100
 
 
 def b64(text):
@@ -92,7 +97,8 @@ class EngineError(Exception):
 
 
 class Engine:
-    def __init__(self, opts):
+    def __init__(self, opts, timeout=5):
+        self.timeout = timeout
         self.opts = opts
         self.lock = threading.Lock()
         self.next_id = 0
@@ -102,12 +108,12 @@ class Engine:
         server, local = self.opts.get("server") or os.environ.get("MELODY_SERVER"), self.opts.get("local")
         if server and not local and not server.startswith("/"):
             host, port = split_host(server)
-            sock = socket.create_connection((host, port), timeout=5)
+            sock = socket.create_connection((host, port), timeout=self.timeout)
         else:
             path = server if server and not local else os.path.join(
                 os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "melodyd.sock")
             sock = socket.socket(socket.AF_UNIX)
-            sock.settimeout(5)
+            sock.settimeout(self.timeout)
             sock.connect(path)
         self.sock, self.f = sock, sock.makefile("rwb")
         password = self._password()
@@ -148,7 +154,7 @@ class Engine:
         while len(answers) < len(ids):
             line = self.f.readline()
             if not line:
-                raise EngineError("the engine closed the connection")
+                raise ConnectionError("the engine closed the connection")
             msg = json.loads(line)
             if msg.get("id") in ids:  # notifications have no id
                 answers[msg["id"]] = msg
@@ -168,17 +174,19 @@ class Engine:
     def many(self, calls):
         """Pipelined: all requests go out before any answer is awaited."""
         with self.lock:
-            for attempt in (0, 1):
-                try:
-                    if self.f is None:
-                        self._connect()
-                    ids = [self._send(m, p) for m, p in calls]
-                    self.f.flush()
-                    return self._recv(ids)
-                except (OSError, ValueError) as e:
+            # Never replay a possibly committed playback or queue edit on timeout.
+            try:
+                if self.f is None:
+                    self._connect()
+                ids = [self._send(m, p) for m, p in calls]
+                self.f.flush()
+                return self._recv(ids)
+            except (OSError, ValueError, EngineError) as e:
+                if self.f:
+                    self.f.close()
+                    self.sock.close()
                     self.f = None
-                    if attempt:
-                        raise EngineError(str(e)) from e
+                raise EngineError(str(e)) from e
 
     def call(self, method, params=None):
         return self.many([(method, params)])[0]
@@ -194,19 +202,20 @@ class Covers:
         self.on_new = on_new
         self.todo = queue.Queue()
         self.pending = set()
+        self.retry = {}
         os.makedirs(CACHE, exist_ok=True)
         threading.Thread(target=self._run, daemon=True).start()
 
     @staticmethod
     def _file(key):
-        return os.path.join(CACHE, hashlib.sha1(key.encode()).hexdigest()[:20])
+        return os.path.join(CACHE, hashlib.sha1(f"{COVER_PX}:{key}".encode()).hexdigest()[:20])
 
     def icon(self, key, params, fallback):
         """Path of the cached cover, or `fallback` while it is fetched."""
         f = self._file(key)
         if os.path.exists(f + ".jpg"):
             return f + ".jpg"
-        if not os.path.exists(f + ".none") and key not in self.pending:
+        if key not in self.pending and self.retry.get(key, 0) <= time.monotonic():
             self.pending.add(key)
             self.todo.put((key, params))
         return fallback
@@ -221,125 +230,346 @@ class Covers:
                     [("catalogue.artwork", dict(p, size=COVER_PX)) for _, p in batch])
             except EngineError:
                 answers = [None] * len(batch)
+            changed = False
             for (key, _), a in zip(batch, answers):
                 f = self._file(key)
-                img = base64.b64decode(a["image"]) if a and a.get("image") else b""
-                with open(f + (".jpg" if img else ".none"), "wb") as fh:
-                    fh.write(img)
+                try:
+                    if a and a.get("image"):
+                        tmp = f + f".{os.getpid()}.tmp"
+                        with open(tmp, "wb") as fh:
+                            fh.write(base64.b64decode(a["image"], validate=True))
+                        os.replace(tmp, f + ".jpg")
+                        changed = True
+                    else:
+                        self.retry[key] = time.monotonic() + 60
+                except (OSError, ValueError):
+                    self.retry[key] = time.monotonic() + 60
                 self.pending.discard(key)
-            self.on_new()
+            if changed:
+                self.on_new()
 
 
-# ── the mode ─────────────────────────────────────────────────────────────────
+# Navigation targets stay in the provider. A short query prefix identifies
+# each one, even for two editions of the same album or song.
+VIEWS = {
+    "queue": ("Queue", "view-media-playlist"),
+    "up next": ("Up Next", "go-last"),
+    "playlists": ("Playlists", "folder-music"),
+    "discover": ("Discover", "system-search"),
+    "favorites": ("Favorites", "emblem-favorite"),
+    "new": ("Recently added", "document-open-recent"),
+    "history": ("Recently played", "document-open-recent"),
+    "rated": ("Highly rated albums", "starred"),
+    "surprise": ("Random albums", "media-playlist-shuffle"),
+    "speakers": ("Speakers", "audio-speakers"),
+}
+ALIASES = {"speaker": "speakers", "outputs": "speakers", "output": "speakers",
+           "upnext": "up next", "playlist": "playlists", "favourites": "favorites",
+           "recently added": "new", "recently played": "history", "random albums": "surprise"}
+GRID = {"artist", "new", "surprise", "rated"}
+SLOW = {"history", "rated", "dynamic"}
+SEARCH = "Search albums, artists, tracks…"
+
+
+def matches(words, *parts):
+    text = " ".join(p for p in parts if p).casefold()
+    return all(w in text for w in words.casefold().split())
+
+
+def track_title(t):
+    return t.get("title") or t.get("label") or unb64(t["key"]).rsplit("/", 1)[-1]
+
+
+def track_info(t):
+    return " · ".join(filter(None, (t.get("artist"), t.get("album"), clock(t.get("duration_ms")))))
+
+
+def load_collection(engine, kind, target):
+    """Slow full-library queries run off the input loop, on their own connection."""
+    if kind == "history":
+        return engine.call("catalogue.filter", {
+            "query": "HISTORY(lastplayed) PRESENT SORT DESCENDING HISTORY(lastplayed)", "limit": 100})["entries"]
+    if kind == "rated":
+        # The filter returns tracks. Resolve one track per album to its album key.
+        paths = {}
+        offset = 0
+        while len(paths) < 60:
+            page = engine.call("catalogue.filter", {"query": "albumrating GREATER 7",
+                                                    "offset": offset, "limit": 200})
+            for t in page["entries"]:
+                paths.setdefault(t["album_rating_hash"], t["key"])
+            if not page["more"] or not page["entries"]:
+                break
+            offset += len(page["entries"])
+        pages = engine.many([("catalogue.query", {"kind": 1, "path": path, "limit": 1})
+                             for path in list(paths.values())[:60]]) if paths else []
+        return sorted([a for p in pages for a in p["entries"]], key=lambda a: -a["album_rating"])
+    rule = target
+    params = {k: rule[k] for k in ("query", "limit", "shuffle", "group_by", "groups", "per_group") if k in rule}
+    paths = engine.call("catalogue.select", params)["paths"]
+    tracks = []
+    for i in range(0, len(paths), 100):
+        batch = engine.call("catalogue.cached_tracks", {"paths": paths[i:i + 100]})
+        for row in batch["tracks"]:
+            if row:
+                tracks.append({**row, "key": row["path"], "rating": max(0, row.get("rating", 0))})
+    return tracks
+
 
 class Mode:
     def __init__(self, opts):
+        self.opts = opts
         self.engine = Engine(opts)
-        self.out_lock = threading.Lock()
-        self.state_lock = threading.Lock()
+        self.events = queue.Queue()
+        self.covers = Covers(opts, lambda: self.events.put({"covers": True}))
         self.query = None
-        self.view = None  # (query, raw data) last shown, re-rendered when covers arrive
-        self.handlers = {}  # item id -> callable(action); returning "nav" skips the refresh
-        self.rate_targets = {}  # rating view query -> what it rates
-        self.shown_query = ""
-        self.covers = Covers(opts, self.redraw)
+        self.view = None
+        self.handlers = {}
+        self.targets = {}
+        self.prefixes = {}
+        self.search_extra = None
+        self.collections = {}
+        self.loading = set()
+        self.next_tick = 0
+        self.limit = PAGE
 
-    # output
-    def emit(self, obj):
-        with self.out_lock:
-            sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+    @staticmethod
+    def emit(obj):
+        print(json.dumps(obj, ensure_ascii=False), flush=True)
 
-    def redraw(self):
-        with self.state_lock:
-            if self.view is not None:
-                self.emit({"items": self.render(*self.view)})
+    def scope(self, kind, label, key="", target=None):
+        identity = (kind, key)
+        if identity not in self.prefixes:
+            self.prefixes[identity] = f"{kind}#{len(self.prefixes)}› "
+        prefix = self.prefixes[identity]
+        self.targets[prefix] = (kind, label, target)
+        return prefix
+
+    def nav(self, kind, subtitle=None, badge=None):
+        label, icon = VIEWS[kind]
+        return {"id": "nav:" + kind, "title": label, "subtitle": subtitle, "badge": badge,
+                "icon": icon, "verb": "Open", "set_query": self.scope(kind, label)}
+
+    def route(self, q):
+        head, sep, tail = q.partition("› ")
+        prefix = head + sep
+        if sep and prefix in self.targets:
+            kind, label, target = self.targets[prefix]
+            return kind, target, tail, {"match": prefix, "label": label}
+        text = q.strip()
+        lower = text.casefold()
+        if lower.startswith("artist:"):
+            return "artist", {"name": text[7:].strip(), "key": b64(text[7:].strip())}, "", None
+        kind = ALIASES.get(lower, lower)
+        if kind in VIEWS:
+            return kind, None, "", None
+        return ("search" if text else "home"), None, text, None
 
     def show(self, q):
+        kind, target, text, scope = self.route(q)
+        # A filter within a drill-down acts on the entire snapshot, including
+        # rows past the current page. No remote lookup for each character.
+        if q != self.query:
+            self.limit = PAGE
+            if scope and self.view and self.route(self.query)[3] == scope:
+                self.query = q
+                self.view = (kind, target, text, self.view[3])
+                self.redraw()
+                return
+        self.query = q
+        self.view = None
+        self.handlers = {}
+        self.emit({"scope": scope, "layout": {"columns": "auto"} if kind in GRID else None,
+                   "placeholder": "Filter…" if scope else SEARCH, "message": None})
         try:
-            data = self.fetch(q)
+            data = self.fetch(kind, target, text)
+            self.view = (kind, target, text, data)
+            self.redraw()
+            self.next_tick = time.monotonic() + 1
         except EngineError as e:
-            self.view = None
-            self.emit({"items": [{
-                "title": "Melody's engine is not reachable", "subtitle": str(e),
-                "icon": "dialog-error", "sticky": True}]})
-            return
-        with self.state_lock:
-            if q != self.query:
-                return  # a newer query is on its way
-            self.view = (q, data)
-            self.emit({"items": self.render(q, data)})
+            self.error(e)
 
-    # data
-    def fetch(self, q):
-        q = q.strip()
-        if q in self.rate_targets:
-            return {"rate": self.rate_targets[q]}
-        if not q:
+    def error(self, e):
+        self.view = None
+        self.handlers = {}
+        self.emit({"layout": None, "message": None})
+        self.emit({"items": [{"title": "Melody · Retry", "subtitle": str(e), "icon": "dialog-error",
+                              "id": "retry", "verb": "Retry", "keep_open": True}]})
+
+    def redraw(self):
+        if self.view is None:
+            return
+        kind, target, text, data = self.view
+        self.handlers = {}
+        if data is None:
+            items = [{"title": "Loading…", "icon": "view-refresh", "keep_open": True}]
+        else:
+            items = self.render(kind, target, text, data)
+        if not items:
+            title = "Nothing found" if text else {
+                "queue": "The queue is empty", "up next": "Nothing requested",
+                "favorites": "No favorites yet", "history": "No listening history yet",
+                "rated": "No albums rated four stars or higher",
+            }.get(kind, "No results")
+            items = [{"title": title, "subtitle": text, "icon": "edit-find", "keep_open": True}]
+        self.emit({"items": items})
+
+    def more(self, _action):
+        self.limit += PAGE
+        self.redraw()
+        return "nav"
+
+    def page_full(self, items):
+        if len(items) < self.limit:
+            return False
+        items.append(self.item("more", self.more, title="Show more…", icon="go-down",
+                               verb="More", keep_open=True))
+        return True
+
+    def load(self, key, kind, target):
+        try:
+            result = load_collection(Engine(self.opts, timeout=30), kind, target)
+        except EngineError as e:
+            result = e
+        self.events.put({"collection": key, "result": result})
+
+    def current_track(self, path):
+        fav, lib = self.engine.many([
+            ("favorites.state", {"paths": [path]}),
+            ("catalogue.query", {"kind": 2, "path": path, "limit": 1})])
+        return fav["favorites"][0], (lib["entries"] or [None])[0]
+
+    def fetch(self, kind, target, text):
+        if kind in SLOW:
+            key = (kind, target["id"] if target else "")
+            if key not in self.collections and key not in self.loading:
+                self.loading.add(key)
+                threading.Thread(target=self.load, args=(key, kind, target), daemon=True).start()
+            return self.collections.get(key)
+        if kind in ("rate", "discover"):
+            return {}
+        if kind == "home":
             state, np, newest, outs = self.engine.many([
                 ("playback.state", {}),
                 ("playback.now_playing", {}),
-                ("catalogue.query", {"kind": 1, "text": "", "limit": 6, "newest_first": True}),
+                ("catalogue.query", {"kind": 1, "limit": 6, "newest_first": True}),
                 ("outputs.list", {}),
             ])
-            fav, lib = None, None
-            if state.get("path"):
-                fav_answer, lib = self.engine.many([
-                    ("favorites.state", {"paths": [state["path"]]}),
-                    ("catalogue.query", {"kind": 2, "text": "", "path": state["path"], "limit": 1})])
-                fav = fav_answer["favorites"][0]
-                lib = (lib["entries"] or [None])[0]
-            return {"home": True, "state": state, "np": (np or {}).get("track"), "newest": newest["entries"],
-                    "outputs": outs["outputs"], "fav": fav, "lib": lib}
-        if q.lower().startswith("artist:"):
-            name = q[7:].strip()
-            albums = self.engine.call("catalogue.query", {"kind": 1, "text": "", "artist": b64(name), "limit": 200})
-            return {"artist": name, "albums": albums["entries"]}
-        if q.lower() in ("speakers", "speaker", "outputs", "output"):
-            return {"speakers": self.engine.call("outputs.list")["outputs"]}
-        albums, artists, tracks, outs, rules, lists, state = self.engine.many([
-            ("catalogue.query", {"kind": 1, "text": q, "limit": ALBUMS}),
-            ("catalogue.query", {"kind": 0, "text": q, "limit": ARTISTS}),
-            ("catalogue.query", {"kind": 2, "text": q, "limit": TRACKS}),
-            ("outputs.list", {}),
-            ("dynamic.rules", {}),
-            ("list.all", {}),
-            ("playback.state", {}),
-        ])
-        lib = None
-        if q.lower().split()[0] == "rate" and state.get("path"):
-            lib = (self.engine.call("catalogue.query", {"kind": 2, "text": "", "path": state["path"],
+            fav, lib = self.current_track(state["path"]) if state.get("path") else (None, None)
+            return {"state": state, "np": (np or {}).get("track"), "newest": newest["entries"],
+                    "outputs": outs["outputs"], "fav": fav, "lib": lib, "checked": time.monotonic()}
+        if kind == "artist":
+            return self.engine.call("catalogue.query", {"kind": 1, "artist": target["key"], "limit": 200})["entries"]
+        if kind == "album":
+            return self.album_tracks(target["key"])
+        if kind == "speakers":
+            return self.engine.call("outputs.list")["outputs"]
+        if kind in ("queue", "up next"):
+            method = "playback.queue" if kind == "queue" else "playback.requests"
+            state, rows = self.engine.many([("playback.state", {}), (method, {"details": True})])
+            return {"state": state, **rows}
+        if kind == "playlists":
+            lists, rules = self.engine.many([("list.all", {}), ("dynamic.rules", {})])
+            return {"lists": lists["lists"], "rules": rules["rules"]}
+        if kind in ("favorites", "list"):
+            lid = target["id"] if target else self.engine.call("favorites.state", {"paths": []})["list"]
+            return self.engine.call("list.get", {"id": lid}) if lid else {"items": []}
+        if kind == "new":
+            return self.engine.call("catalogue.query", {"kind": 1, "newest_first": True, "limit": 60})["entries"]
+        if kind == "surprise":
+            if kind not in self.collections:
+                self.collections[kind] = self.random_query({"kind": 1, "limit": 24})
+            return self.collections[kind]
+        return self.search(text)
+
+    def search(self, text):
+        # Speakers and playlists rarely change between two keystrokes.
+        now = time.monotonic()
+        extra = self.search_extra
+        calls = [("catalogue.query", {"kind": kind, "text": text, "limit": limit})
+                 for kind, limit in ((1, ALBUMS), (0, ARTISTS), (2, TRACKS * 4))]
+        if not extra or now >= extra[0]:
+            calls += [("outputs.list", {}), ("dynamic.rules", {}), ("list.all", {})]
+        albums, artists, tracks, *info = self.engine.many(calls)
+        if info:
+            self.search_extra = now + 10, info
+        outs, rules, lists = self.search_extra[1]
+        state, lib = {}, None
+        first = text.casefold().split()[0]
+        if first == "rate" or "shuffle".startswith(first) or "random".startswith(first):
+            state = self.engine.call("playback.state")
+        if first == "rate" and state.get("path"):
+            lib = (self.engine.call("catalogue.query", {"kind": 2, "path": state["path"],
                                                         "limit": 1})["entries"] or [None])[0]
-        return {"albums": albums["entries"], "artists": artists["entries"], "tracks": tracks["entries"],
+        songs = tracks["entries"]
+        # Word matches come in artist order. A common title can fall hundreds
+        # of rows beyond this page. Ask the title index before ranking it.
+        if tracks.get("more") and 2 <= len(text) <= 256 and len(text.split()) <= 64:
+            quoted = text.replace('"', '""')
+            exact = self.engine.call("catalogue.filter", {"query": f'title IS "{quoted}"', "limit": TRACKS})
+            seen = {t["key"] for t in songs}
+            songs = songs + [t for t in exact["entries"] if t["key"] not in seen]
+        return {"albums": albums["entries"], "artists": artists["entries"], "tracks": songs,
                 "outputs": outs["outputs"], "rules": rules["rules"], "lists": lists["lists"], "state": state,
                 "lib": lib}
 
-    # items
-    def render(self, q, d):
-        self.handlers = {}
-        self.shown_query = q
-        if "rate" in d:
-            return self.rating_view(d["rate"])
-        if d.get("home"):
-            return self.home(d)
-        if "artist" in d:
-            return self.artist_view(d)
-        if "speakers" in d:
-            return [self.speaker(o) for o in d["speakers"]]
-        ql = q.strip().lower()
-        exact = [a for a in d["artists"] if (a.get("label") or "").lower() == ql]
-        others = [a for a in d["artists"] if a not in exact]
-        # An album by the artist typed outranks one that merely mentions it.
-        albums = sorted(d["albums"], key=lambda a: ((a.get("label") or "").lower() != ql,
-                                                    (a.get("artist") or "").lower() != ql))
-        items = self.commands(q, d)
-        items += [self.artist(a) for a in exact]
-        items += [self.album(a) for a in albums]
-        items += [self.artist(a) for a in others]
-        items += [self.track(t) for t in d["tracks"]]
-        if not items:
-            items = [{"title": "Nothing found", "subtitle": f"for “{q}”", "icon": "edit-find", "sticky": True}]
-        return items
+    def render(self, kind, target, text, data):
+        if kind == "rate":
+            return self.rating_view(target)
+        if kind == "home":
+            return self.home(data)
+        if kind == "discover":
+            return [self.nav(k) for k in ("new", "history", "rated", "favorites", "surprise")
+                    if matches(text, VIEWS[k][0])]
+        if kind == "speakers":
+            return [self.speaker(o) for o in data if matches(text, o["name"])]
+        if kind in GRID:
+            items = []
+            if kind == "artist" and data and not text:
+                items.append(self.item(
+                    "shuffle:" + target["key"], lambda _: self.shuffle_artist(target["key"]),
+                    title="Shuffle " + target["name"], icon="media-playlist-shuffle", verb="Play"))
+                data = sorted(data, key=lambda a: a.get("date") or "")
+            if kind == "surprise" and not text:
+                items.append(self.item("reroll", lambda _: self.collections.pop("surprise", None),
+                                       title="Pick again", icon="view-refresh", verb="Refresh", keep_open=True))
+            return items + [self.album(a, browse=True) for a in data
+                            if matches(text, a.get("label"), a.get("artist"), a.get("date"))]
+        if kind in ("queue", "up next"):
+            return self.queue_view(kind, data, text)
+        if kind == "playlists":
+            return self.playlists(data, text)
+        if kind in ("list", "favorites"):
+            return self.list_view(data, text)
+        if kind in ("album", "dynamic", "history"):
+            return self.tracks_view(kind, target, data, text)
+        return self.results(text, data)
+
+    def results(self, q, d):
+        needle = q.casefold()
+
+        def rank(title, artist=""):
+            s = title.casefold()
+            artist = (artist or "").casefold()
+            if needle in (s, f"{artist} {s}", f"{s} {artist}"):
+                return 0
+            if artist == needle:
+                return 1
+            return 2 if s.startswith(needle) else 3 if needle in s else 4
+
+        tracks = sorted(d["tracks"], key=lambda t: rank(track_title(t), t.get("artist")))[:TRACKS]
+        candidates = [(self.artist(a), "") for a in d["artists"]]
+        candidates += [(self.album(a), a.get("artist")) for a in d["albums"]]
+        candidates += [(self.track(t), t.get("artist")) for t in tracks]
+        candidates.sort(key=lambda pair: rank(pair[0]["title"], pair[1]))
+        music = [item for item, _ in candidates]
+        commands = self.commands(q, d)
+        strong = needle in ("play", "pause", "resume", "toggle", "next", "skip", "previous", "prev",
+                            "stop", "shuffle", "random", "favorite", "favourite", "rate", "vol", "volume")
+        if strong or needle.startswith(("rate ", "vol ", "volume ", "play on ")):
+            return commands + music
+        exact = [item for item in commands if rank(item["title"]) == 0]
+        return exact + music + [item for item in commands if item not in exact]
 
     def item(self, iid, handler, **fields):
         self.handlers[iid] = handler
@@ -355,14 +585,18 @@ class Mode:
             sub = np.get("artist") or ""
             if np.get("album"):
                 sub += f" — {np['album']}" + (f" ({np['date'][:4]})" if np.get("date") else "")
-            pos = f"{clock(st.get('position_ms'))} / {clock(st.get('duration_ms'))}"
+            pos = " / ".join(filter(None, (clock(st.get("position_ms")), clock(st.get("duration_ms")))))
             if d.get("lib") and d["lib"].get("rating"):
                 sub = f"{stars(d['lib']['rating'])}  {sub}"
+            if d["fav"]:
+                sub = "♥  " + sub
+            duration = st.get("duration_ms") or 0
+            progress = min(1, max(0, (st.get("position_ms") or 0) / duration)) if duration > 0 else None
             items.append(self.item(
-                "np", self.np_action,
+                "np:" + np["path"], lambda action: self.np_action(action, np["path"]), progress=progress,
                 title=np.get("title") or "Unknown title", subtitle=sub,
                 icon=self.cover_for_path(np.get("path"), "multimedia-audio-player"),
-                badge=pos if playing else f"paused · {pos}",
+                badge=pos if playing else f"{st.get('status')} · {pos}",
                 verb="Pause" if playing else "Play", keep_open=True,
                 actions=[
                     {"title": "Next track", "id": "next", "icon": "media-skip-forward", "keep_open": True},
@@ -375,6 +609,10 @@ class Mode:
             items.append(self.item("np", self.remote("playback.resume"), title="Nothing playing",
                                    subtitle=f"{count(st['queue_size'], 'track')} queued", icon="media-playback-start",
                                    verb="Play", keep_open=True))
+        items += [self.nav("queue", badge=count(st.get("queue_size", 0), "track")),
+                  self.nav("up next", badge=count(st.get("requests", 0), "track")),
+                  self.nav("playlists", "Saved, working and dynamic playlists"),
+                  self.nav("discover", "New albums, history, favorites and more")]
         items.append(self.item("cmd:next", self.remote("playback.next"), title="Next track",
                                icon="media-skip-forward", verb="Skip", keep_open=True))
         items.append(self.item("cmd:prev", self.remote("playback.previous"), title="Previous track",
@@ -388,14 +626,12 @@ class Mode:
             keep_open=True,
             actions=[{"title": "Quieter", "id": "down", "icon": "audio-volume-low", "keep_open": True}]))
         sel = next((o for o in d["outputs"] if o.get("selected")), None)
-        if sel and len(d["outputs"]) > 1:
-            items.append({"id": "nav:speakers", "title": f"Playing on {sel['name']}",
-                          "subtitle": "choose a speaker", "icon": "audio-speakers",
-                          "set_query": "speakers", "verb": "Choose"})
+        if sel:
+            items.insert(5, dict(self.nav("speakers"), title=f"Playing on {sel['name']}", verb="Choose"))
         items += [dict(self.album(a), badge="new") for a in d["newest"]]
         return items
 
-    def np_action(self, action):
+    def np_action(self, action, path=None):
         if action == "next":
             self.engine.call("playback.next")
         elif action == "prev":
@@ -403,9 +639,9 @@ class Mode:
         elif action == "stop":
             self.engine.call("playback.stop")
         elif action == "fav":
-            st = self.engine.call("playback.state")
-            on = self.engine.call("favorites.state", {"paths": [st["path"]]})["favorites"][0]
-            self.engine.call("favorites.toggle", {"favorite": not on})
+            result = self.engine.call("favorites.toggle", {"path": path} if path else {})
+            self.search_extra = None
+            return "Added to Favorites" if result["favorite"] else "Removed from Favorites"
         else:
             st = self.engine.call("playback.state")
             self.engine.call("playback.pause" if st.get("status") == "playing" else "playback.resume")
@@ -421,9 +657,9 @@ class Mode:
         """A Tab action opening the rating view, or None if this can't be rated."""
         if not rating_hash:
             return None
-        view = f"rate {'album' if album else 'track'}: {label}"
-        self.rate_targets[view] = {"hash": rating_hash, "album": album, "label": label,
-                                   "current": current or 0, "back": self.shown_query}
+        target = {"hash": rating_hash, "album": album, "label": label,
+                  "current": current or 0, "back": self.query}
+        view = self.scope("rate", "Rate album" if album else "Rate track", (album, rating_hash), target)
         return {"title": f"Rate {'album' if album else 'track'}…" + (f"  {stars(current)}" if current else ""),
                 "id": "rate-album" if album else "rate-track", "icon": "starred", "set_query": view}
 
@@ -432,7 +668,7 @@ class Mode:
         for v in range(10, 0, -1):
             items.append(self.item(
                 f"rating:{v}", lambda _a, v=v: self.rate(t, v),
-                title=stars(v), subtitle=f"{v / 2:g} of 5" + (" · current" if v == t["current"] else ""),
+                title=stars(v), subtitle=f"{v / 2:g} of 5 · {t['label']}",
                 icon="starred" if v % 2 == 0 else "semi-starred", verb="Rate", keep_open=True,
                 badge="current" if v == t["current"] else None))
         items.append(self.item("rating:0", lambda _a: self.rate(t, 0), title="Clear rating",
@@ -442,45 +678,189 @@ class Mode:
     def rate(self, t, value):
         self.engine.call("catalogue.set_rating", {"hash": t["hash"], "album": t["album"], "rating": value})
         t["current"] = value
+        self.collections.pop(("rated", ""), None)
+        self.collections.pop(("history", ""), None)
         self.emit({"set_query": t["back"]})  # back to where the rating was asked for
         return "nav"
 
     QUEUE_ACTIONS = [
-        {"title": "Add to queue", "id": "add", "icon": "list-add"},
-        {"title": "Add to Up Next", "id": "upnext", "icon": "go-last"},
+        {"title": "Add to queue", "id": "add", "keep_open": True, "icon": "list-add"},
+        {"title": "Add to Up Next", "id": "upnext", "keep_open": True, "icon": "go-last"},
     ]
 
-    def album(self, a):
-        bits = [a.get("artist"), (a.get("date") or "")[:4], count(a['tracks'], 'track') if a.get("tracks") else None]
+    def album(self, a, browse=False):
+        key = a["key"]
+        title = a.get("label") or a.get("album") or "Unknown album"
+        details = [a.get("artist"), (a.get("date") or "")[:4], count(a.get("tracks", 0), "track")]
+        view = self.scope("album", title, key, a)
+        play = {"title": "Play album", "id": "play", "icon": "media-playback-start"}
+        open_album = {"title": "Show tracks", "set_query": view, "icon": "view-media-playlist"}
+        actions = [play if browse else open_album] + self.QUEUE_ACTIONS
+        rate = self.rate_action(True, a.get("album_rating_hash") or a.get("rating_hash"),
+                                f"{title} — {a.get('artist') or '?'}", a.get("album_rating"))
+        if rate:
+            actions.append(rate)
         return self.item(
-            "album:" + a["key"], lambda act, key=a["key"]: self.place(act, self.album_tracks(key)),
-            title=a.get("label") or a.get("album") or "Unknown album",
-            subtitle=" · ".join(b for b in bits if b),
-            icon=self.covers.icon("album:" + a["key"], {"album_key": a["key"]}, "media-optical"),
-            badge=stars(a.get("album_rating") or 0) or "album", verb="Play",
-            actions=self.QUEUE_ACTIONS + [x for x in [self.rate_action(
-                True, a.get("album_rating_hash") or a.get("rating_hash"),
-                f"{a.get('label') or a.get('album')} — {a.get('artist') or '?'}", a.get("album_rating"))] if x])
+            "album:" + key, lambda act: self.place(act, self.album_tracks(key)),
+            title=title, subtitle=" · ".join(filter(None, details)),
+            icon=self.covers.icon("album:" + key, {"album_key": key}, "media-optical"),
+            badge=stars(a.get("album_rating")) or "album", verb="Tracks" if browse else "Play",
+            set_query=view if browse else None, actions=actions)
 
     def artist(self, a):
-        n = a.get("albums") or 0
-        return {"id": "artist:" + a["key"], "title": a.get("label") or unb64(a["key"]),
-                "subtitle": f"{count(n, 'album')} · {count(a.get('tracks', 0), 'track')}",
+        name = a.get("label") or unb64(a["key"])
+        return {"id": "artist:" + a["key"], "title": name,
+                "subtitle": f"{count(a.get('albums', 0), 'album')} · {count(a.get('tracks', 0), 'track')}",
                 "icon": "avatar-default", "badge": "artist", "verb": "Albums",
-                "set_query": "artist:" + (a.get("label") or unb64(a["key"]))}
+                "set_query": self.scope("artist", name, a["key"], {"name": name, "key": a["key"]})}
 
-    def track(self, t):
-        sub = t.get("artist") or ""
-        if t.get("album"):
-            sub += f" — {t['album']}" + (f" ({t['date'][:4]})" if t.get("date") else "")
-        if t.get("duration_ms", -1) >= 0:
-            sub += f" · {clock(t['duration_ms'])}"
+    def track(self, t, handler=None, badge=None):
+        def activate(action):
+            if action == "fav":
+                return self.np_action("fav", t["key"])
+            return handler(action) if handler else self.play_track(action, t)
+
         return self.item(
-            "track:" + t["key"], lambda act, t=t: self.play_track(act, t),
-            title=t.get("title") or t.get("label") or unb64(t["key"]).rsplit("/", 1)[-1],
-            subtitle=sub, icon=self.cover_for_path(t["key"], "audio-x-generic"),
-            badge=stars(t.get("rating") or 0) or "track", verb="Play",
-            actions=self.QUEUE_ACTIONS + self.track_rate_actions(t))
+            "track:" + t["key"], activate, title=track_title(t), subtitle=track_info(t),
+            icon=self.cover_for_path(t["key"], "audio-x-generic"),
+            badge=badge or stars(t.get("rating")) or "track", verb="Play",
+            actions=self.QUEUE_ACTIONS + [{"title": "Toggle favorite", "id": "fav",
+                                          "icon": "emblem-favorite", "keep_open": True}]
+            + self.track_rate_actions(t))
+
+    def tracks_view(self, kind, target, tracks, text):
+        items = []
+        if tracks and not text and kind != "history":
+            title = target.get("name") or target.get("label") or target.get("album")
+            duration = sum(max(0, t.get("duration_ms") or 0) for t in tracks)
+            items.append(self.item("play-all", lambda act: self.place(act, tracks),
+                                   title=f"Play {title}", icon=self.cover_for_path(tracks[0]["key"], "media-optical"),
+                                   subtitle=f"{count(len(tracks), 'track')} · {clock(duration)}",
+                                   actions=self.QUEUE_ACTIONS, verb="Play"))
+        for index, t in enumerate(tracks):
+            if not matches(text, track_title(t), t.get("artist"), t.get("album")):
+                continue
+            if self.page_full(items):
+                break
+            if kind == "history":
+                items.append(self.track(t))
+            else:
+                def start(action, i=index):
+                    if action:
+                        return self.place(action, [tracks[i]])
+                    return self.place("play", tracks, i)
+
+                items.append(self.track(t, start, str(t.get("track_number") or index + 1)
+                                        if kind == "album" else str(index + 1)))
+        return items
+
+    def playlists(self, data, text, search=False):
+        items = []
+        for pl in sorted(data["lists"], key=lambda p: p["kind"] != "saved"):
+            if not matches(text, pl["name"], "playlist", pl["kind"]):
+                continue
+            view = self.scope("list", pl["name"], pl["id"], pl)
+            items.append(self.playlist_item(pl, view, "list.play", search,
+                                            count(pl["tracks"], "track"), pl["kind"]))
+        for rule in data["rules"]:
+            if not matches(text, rule["name"], "dynamic playlist"):
+                continue
+            view = None
+            if rule.get("source") == "rules":
+                view = self.scope("dynamic", rule["name"], rule["id"], rule)
+            items.append(self.playlist_item(rule, view, "dynamic.play", search,
+                                            "Dynamic playlist", "dynamic"))
+        return items
+
+    def playlist_item(self, pl, view, method, search, subtitle, badge):
+        browse = view and not search
+        actions = []
+        if view:
+            actions.append({"title": "Play playlist", "id": "play", "icon": "media-playback-start"}
+                           if browse else {"title": "Show tracks", "set_query": view, "icon": "view-media-playlist"})
+        dynamic = method == "dynamic.play"
+        play = (lambda _: self.play_rule(pl["id"])) if dynamic else self.remote(method, {"id": pl["id"]})
+        return self.item(method + ":" + pl["id"], play, title=pl["name"], subtitle=subtitle, badge=badge,
+                         icon="media-playlist-shuffle" if dynamic else "view-media-playlist",
+                         verb="Tracks" if browse else "Play", set_query=view if browse else None, actions=actions)
+
+    def list_view(self, data, text):
+        items = []
+        for i, t in enumerate(data["items"]):
+            title = t.get("title") or unb64(t["path"]).rsplit("/", 1)[-1]
+            if not matches(text, title, t.get("artist"), t.get("album")):
+                continue
+            if self.page_full(items):
+                break
+
+            def activate(action, row=t):
+                if not action:
+                    return self.engine.call("list.play", {"id": data["id"], "entry": row["entry"]})
+                entry = {**row, "entry": str(uuid.uuid4()),
+                         "group": {k: row.get(k, "") for k in ("artist", "album", "album_artist", "date")}}
+                return self.add_entries(action, [entry])
+
+            items.append(self.item("entry:" + t["entry"], activate, title=title, subtitle=track_info(t),
+                                   icon=self.cover_for_path(t["path"], "audio-x-generic"),
+                                   badge=str(i + 1), verb="Play", actions=self.QUEUE_ACTIONS))
+        return items
+
+    def queue_view(self, kind, data, text):
+        items = []
+        rows = data["entries"]
+        for i, row in enumerate(rows):
+            title = row.get("title") or unb64(row["path"]).rsplit("/", 1)[-1]
+            info = {**(row.get("group") or {}), "duration_ms": row.get("duration_ms")}
+            if not matches(text, title, info.get("artist"), info.get("album")):
+                continue
+            if self.page_full(items):
+                break
+            actions = []
+            if kind == "queue":
+                actions.append(("upnext", "Add to Up Next", "go-last"))
+            if i:
+                actions.append(("up", "Move up", "go-up"))
+            if i + 1 < len(rows):
+                actions.append(("down", "Move down", "go-down"))
+            actions.append(("remove", "Remove from " + VIEWS[kind][0], "list-remove"))
+            current = row["entry"] == data["state"].get("entry") and kind == "queue"
+            items.append(self.item(
+                f"{kind}:{i}:{row['entry']}", lambda act, index=i: self.queue_action(kind, data, index, act),
+                title=title, subtitle=track_info(info), icon=self.cover_for_path(row["path"], "audio-x-generic"),
+                badge="▶" if current else str(i + 1), verb="Play now", keep_open=True,
+                actions=[{"id": a, "title": label, "icon": icon, "keep_open": True} for a, label, icon in actions]))
+        return items
+
+    def queue_action(self, kind, data, index, action):
+        ids = [row["entry"] for row in data["entries"]]
+        eid = ids[index]
+        if kind == "queue" and action in (None, "upnext"):
+            return self.engine.call("playback.request" if action else "playback.play", {"entry": eid})
+        # The same request may occur twice. Reject a stale position instead of
+        # removing or moving the wrong occurrence.
+        state = self.engine.call("playback.state")
+        revision = "requests_revision" if kind == "up next" else "queue_revision"
+        if state[revision] != data["state"][revision]:
+            raise EngineError("The queue changed. Refresh and try again.")
+        ids.pop(index)
+        destination = index + (-1 if action == "up" else 1)
+        if kind == "up next":
+            if action != "remove":
+                ids.insert(destination if action else 0, eid)
+            self.engine.call("playback.set_requests", {"entries": ids})
+            if not action:
+                self.engine.call("playback.next")
+        else:
+            edit = {"remove": [eid]} if action == "remove" else {
+                "move": [eid], "after": ids[destination - 1] if destination else None}
+            self.edit_queue(data, edit)
+
+    def edit_queue(self, data, edit):
+        # Edit playback only. In particular, do not rewrite a saved playlist.
+        params = {"edits": [edit]}
+        if data.get("list"):
+            params["list"] = data["list"]
+        self.engine.call("playback.edit_queue", params)
 
     def track_rate_actions(self, t):
         if not t:
@@ -491,17 +871,6 @@ class Mode:
             self.rate_action(True, t.get("album_rating_hash"),
                              f"{t.get('album') or '?'} — {t.get('artist') or '?'}", t.get("album_rating")),
         ] if x]
-
-    def artist_view(self, d):
-        name, albums = d["artist"], d["albums"]
-        items = []
-        if albums:
-            items.append(self.item(
-                "shuffle:" + name, lambda _a: self.shuffle_artist(name),
-                title=f"Shuffle {name}", subtitle=f"every track of {count(len(albums), 'album')}",
-                icon="media-playlist-shuffle", verb="Play"))
-        items += [self.album(a) for a in sorted(albums, key=lambda a: a.get("date") or "")]
-        return items or [{"title": f"No albums by {name}", "icon": "edit-find", "sticky": True}]
 
     def speaker(self, o):
         # The engine's "local" output is local to the engine, which is only
@@ -524,7 +893,10 @@ class Mode:
             return all(w in text for w in words)
 
         out = []
-        if words[0] in ("vol", "volume") and len(words) == 2 and words[1].isdigit():
+        if words in (["vol"], ["volume"]):
+            out.append({"title": "Set volume", "subtitle": "Type a percentage, e.g. vol 40",
+                        "icon": "audio-volume-medium", "keep_open": True})
+        if words[0] in ("vol", "volume") and len(words) == 2 and words[1].isdecimal() and len(words[1]) <= 3:
             pct = max(0, min(100, int(words[1])))
             out.append(self.item(f"cmd:setvol:{pct}", lambda _a: self.engine.call("playback.set_volume", {"percent": pct}),
                                  title=f"Set volume to {pct}%", icon="audio-volume-medium", verb="Set", keep_open=True))
@@ -534,7 +906,7 @@ class Mode:
             lib = d["lib"]
             try:
                 value = round(float(num.replace(",", ".")) * 2) if num is not None else None
-            except ValueError:
+            except (ValueError, OverflowError):
                 value = None
             target = {"hash": lib.get("album_rating_hash" if album else "rating_hash"), "album": album,
                       "label": lib.get("album") if album else lib.get("title"),
@@ -559,7 +931,7 @@ class Mode:
             ("cmd:next", "Next track", "media-skip-forward", "skip", "Skip", self.remote("playback.next")),
             ("cmd:prev", "Previous track", "media-skip-backward", "back", "Back", self.remote("playback.previous")),
             ("cmd:stop", "Stop", "media-playback-stop", "", "Stop", self.remote("playback.stop")),
-            ("cmd:fav", "Favorite the playing track", "emblem-favorite", "love like heart", "Toggle",
+            ("cmd:fav", "Favorite the playing track", "emblem-favorite", "love like heart favourite", "Toggle",
              lambda _a: self.np_action("fav")),
             ("cmd:random", "Shuffle " + ("off" if d["state"].get("modes", {}).get("random") else "on"),
              "media-playlist-shuffle", "random", "Switch",
@@ -572,17 +944,8 @@ class Mode:
         for o in d["outputs"]:
             if not o.get("selected") and o.get("online", True) and hit("play on speaker output", o["name"]):
                 out.append(dict(self.speaker(o), title=f"Play on {o['name']}", badge="speaker"))
-        for r in d["rules"]:
-            if hit(r["name"], "dynamic playlist"):
-                out.append(self.item("dyn:" + r["id"], lambda _a, rid=r["id"]: self.play_rule(rid),
-                                     title=r["name"], subtitle="dynamic playlist", icon="media-playlist-shuffle",
-                                     badge="dynamic", verb="Play"))
-        for pl in d["lists"]:
-            if pl.get("kind") == "saved" and hit(pl["name"], "playlist"):
-                out.append(self.item("list:" + pl["id"], lambda _a, lid=pl["id"]: self.engine.call("list.play", {"id": lid}),
-                                     title=pl["name"], subtitle="playlist", icon="view-media-playlist",
-                                     badge="playlist", verb="Play"))
-        return out[:6]
+        out.extend(self.playlists(d, q, search=True))
+        return out
 
     # queueing
     def album_tracks(self, key):
@@ -595,7 +958,7 @@ class Mode:
             e = {"entry": str(uuid.uuid4()), "path": t["key"], "title": t.get("title") or t.get("label") or "",
                  "group": {"album_artist": t.get("artist", ""), "artist": t.get("artist", ""),
                            "album": t.get("album", ""), "date": t.get("date", "")}}
-            if t.get("duration_ms", -1) >= 0:
+            if t.get("duration_ms") is not None and t["duration_ms"] >= 0:
                 e["duration_ms"] = t["duration_ms"]
             out.append(e)
         return out
@@ -608,9 +971,16 @@ class Mode:
         if how == "play":
             self.engine.call("playback.replace_queue", {"entries": entries})
             self.engine.call("playback.play", {"entry": entries[start]["entry"]})
-        elif how == "add":
-            held = self.engine.call("playback.queue").get("entries", [])
-            self.engine.call("playback.replace_queue", {"entries": held + entries})
+        else:
+            self.add_entries(how, entries)
+
+    def add_entries(self, how, entries):
+        if how == "add":
+            queue = self.engine.call("playback.queue")
+            edit = {"insert": entries}
+            if queue["entries"]:
+                edit["after"] = queue["entries"][-1]["entry"]
+            self.edit_queue(queue, edit)
         else:  # Up Next: held by the engine, then asked for in order
             self.engine.call("playback.enqueue", {"entries": entries})
             asked = self.engine.call("playback.requests").get("entries", [])
@@ -623,8 +993,8 @@ class Mode:
         # Enter: the whole album, starting at this track.
         album = self.engine.call("catalogue.query", {"kind": 1, "text": "", "path": t["key"], "limit": 1})["entries"]
         tracks = self.album_tracks(album[0]["key"]) if album else [t]
-        start = next((i for i, x in enumerate(tracks) if x["key"] == t["key"]), 0)
-        self.place("play", tracks if start < len(tracks) else [t], start)
+        start = next((i for i, x in enumerate(tracks) if x["key"] == t["key"]), None)
+        self.place("play", tracks if start is not None else [t], start or 0)
 
     # The engine evaluates a rule over the whole library (about two seconds);
     # the shipped random ones are a random catalogue query or two instead,
@@ -647,41 +1017,110 @@ class Mode:
             return self.engine.call("dynamic.play", {"id": "shipped:random-album"})
         self.place("play", self.album_tracks(album[0]["key"]))
 
-    def shuffle_artist(self, name):
-        tracks = self.engine.call("catalogue.query", {"kind": 2, "text": "", "artist": b64(name), "limit": 5000})["entries"]
+    def shuffle_artist(self, key):
+        tracks = self.engine.call("catalogue.query", {"kind": 2, "text": "", "artist": key, "limit": 5000})["entries"]
         random.shuffle(tracks)
         self.place("play", tracks)
 
-    # loop
     def activate(self, iid, action, q):
+        if q != self.query:
+            self.show(q)
+            return
         fn = self.handlers.get(iid)
-        if fn is None and iid and iid.startswith("cmd:"):
-            fn = {"cmd:next": self.remote("playback.next"), "cmd:prev": self.remote("playback.previous")}.get(iid)
+        result = None
         if fn:
             try:
-                if fn(action) == "nav":
-                    return  # doit navigates; the new query brings the refresh
+                result = fn(action)
+                if result == "nav":
+                    return
             except EngineError as e:
-                self.emit({"items": [{"title": "Melody said no", "subtitle": str(e), "icon": "dialog-error",
-                                      "sticky": True}]})
+                self.error(e)
                 return
-        self.query = q
-        self.show(q)  # refresh (keep_open items stay on screen)
+        self.search_extra = None
+        self.show(q)
+        if isinstance(result, str):
+            self.emit({"message": result})
+        elif action in ("add", "upnext"):
+            self.emit({"message": "Added to queue" if action == "add" else "Added to Up Next"})
 
-    def run(self):
-        self.emit({"activations": True, "placeholder": "Search albums, artists, tracks…", "prompt": "melody"})
+    def tick(self):
+        self.next_tick = time.monotonic() + 1
+        if not self.view or self.view[0] not in ("home", "queue", "up next"):
+            return
+        kind, _, _, data = self.view
+        try:
+            state = self.engine.call("playback.state")
+            old = data["state"]
+            if kind == "home":
+                if any(state.get(k) != old.get(k) for k in ("entry", "path", "instance", "output")):
+                    self.show(self.query)
+                    return
+                data["state"] = state
+                # Another controller can switch speakers or rate the same track
+                # without changing playback state. Check those less often.
+                refresh = time.monotonic() - data["checked"] >= 5
+                if refresh:
+                    data["outputs"] = self.engine.call("outputs.list")["outputs"]
+                    if state.get("path"):
+                        data["fav"], data["lib"] = self.current_track(state["path"])
+                    data["checked"] = time.monotonic()
+                if refresh or any(state.get(k) != old.get(k) for k in (
+                        "position_ms", "duration_ms", "status", "volume_percent", "queue_size", "requests")):
+                    self.redraw()
+            elif any(state.get(k) != old.get(k) for k in ("queue_revision", "requests_revision", "entry")):
+                self.show(self.query)
+        except EngineError as e:
+            self.error(e)
+
+    def read_input(self):
         for line in sys.stdin:
             try:
                 msg = json.loads(line)
             except ValueError:
                 continue
-            q = msg.get("query", "")
+            self.events.put(msg)
+        self.events.put(None)
+
+    def run(self):
+        self.emit({"activations": True, "live": True, "placeholder": SEARCH, "prompt": "melody"})
+        threading.Thread(target=self.read_input, daemon=True).start()
+        pending = None
+        while True:
+            # Drain bursts of keystrokes before doing another catalogue lookup.
+            # An activation is a barrier: it belongs to the preceding query.
+            try:
+                msg = self.events.get(timeout=0 if pending is not None else max(0, self.next_tick - time.monotonic()))
+            except queue.Empty:
+                if pending is not None:
+                    self.show(pending)
+                    pending = None
+                else:
+                    self.tick()
+                continue
+            if msg is None:
+                if pending is not None:
+                    self.show(pending)
+                return
             if "activate" in msg:
+                if pending is not None:
+                    self.show(pending)
+                    pending = None
                 a = msg["activate"]
-                self.activate(a.get("id"), a.get("action"), q)
-            else:
-                self.query = q
-                self.show(q)
+                self.activate(a.get("id"), a.get("action"), msg.get("query", ""))
+            elif "query" in msg:
+                pending = msg["query"]
+            elif "collection" in msg:
+                key, result = msg["collection"], msg["result"]
+                self.loading.discard(key)
+                if not isinstance(result, EngineError):
+                    self.collections[key] = result
+                if self.view and self.view[0] in SLOW and key == (self.view[0], (self.view[1] or {}).get("id", "")):
+                    if isinstance(result, EngineError):
+                        self.error(result)
+                    else:
+                        self.show(self.query)
+            elif "covers" in msg and pending is None:
+                self.redraw()
 
 
 def parse_args(argv):

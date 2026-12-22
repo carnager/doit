@@ -286,20 +286,39 @@ instantly and refreshes in the background.
 A front end for [Melody](https://github.com/carnager/melody) that talks to
 `melodyd` over its own protocol. Prefix `m `:
 
-- **empty query:** what's playing, with its cover. Enter pauses or resumes;
-  Tab gives next, previous, favourite and stop. Below it are next/previous,
-  volume, the speaker in use, and the newest albums. Controls keep doit open,
-  like a remote.
-- **words:** matching controls, dynamic playlists, saved playlists and
-  speakers, then albums, artists and tracks, live, with covers. An exact
-  artist match comes first.
-- **Enter** plays an album, or a track's album from that track. **Tab** offers
-  *Add to queue*, *Add to Up Next* and *Rate…*.
-- **an artist:** Enter shows their albums (`artist:NAME`) with *Shuffle NAME*
-  on top. `speakers` switches where it plays. `vol 40` sets the volume.
-- **Ratings:** *Rate album…* / *Rate track…* (Tab) open a star picker, with
-  half stars, and return you where you were. `rate 4.5` / `rate album 4`
-  rate what's playing; `rate 0` clears.
+Open `m ` for live progress, cover art, rating, favorite status and the
+selected speaker. **Enter** on the current track pauses or resumes playback.
+**Tab** offers next, previous, favorite, stop and ratings. Use `vol 40` to
+set the volume or `speakers` to switch outputs.
+
+Search by artist, album or track. Exact titles and artist–title pairs rank
+above partial matches. **Enter** plays a search result immediately. For a
+track, playback starts there and continues through its album. On an album,
+**Tab → Show tracks** opens the tracklist.
+
+Choose a row on the home screen to browse. Type to filter within a view
+when its name appears in the pill. **←** goes back from an untouched view
+or from the start of the input (first column in a grid).
+
+- **Artists** open a cover grid, also available via `artist:NAME`. Select
+  *Shuffle* or open an album. **Tab → Play album** plays it directly.
+- **Queue** and **Up Next** show the current order. **Enter** plays a track
+  now. **Tab** moves or removes it. Queue edits apply to playback and leave
+  the saved playlist file alone. Use **Tab → Add to queue** or **Add to Up
+  Next** on search results to keep adding music without closing doit.
+- **Playlists** lists saved, working and dynamic playlists. Open one to
+  play from a particular track, or use **Tab** to play the whole list.
+  Dynamic playlists based on library rules preview a selection. Last.fm
+  playlists play directly.
+- **Discover** offers recently added albums, the last 100 distinct tracks
+  played, albums rated at least four stars, favorites and a random cover
+  grid. *Pick again* refreshes the random selection.
+- **Ratings** use half-star steps. The *Rate album…* and *Rate track…*
+  actions return to the previous view. `rate 4.5` and `rate album 4`
+  rate what's playing. `rate 0` clears the track rating.
+
+You can also type `queue`, `up next`, `playlists`, `discover`, `new`,
+`history`, `rated`, `favorites` or `surprise` directly.
 
 It uses the same engine as `melody-cli`: `$MELODY_SERVER` and
 `$MELODY_PASSWORD_FILE`, or `--server`, `--local` and `--password-file`. When
