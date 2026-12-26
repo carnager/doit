@@ -144,6 +144,22 @@ def mpv_query(sock_path, prop):
     return None
 
 
+def cover_file(api, item):
+    """The item's poster as a local file, or None.
+
+    mpv-mpris finds no artwork for an http stream by itself: it only shows
+    what mpv has in cover-art-files. It splits that list at commas, so this is
+    always the cached copy, never the library path with the title in it.
+    """
+    if not item.get("posterPath"):
+        return None
+    dest = Artwork.path("poster", item["id"], item.get("posterMtimeUnix"))
+    if os.path.exists(dest):
+        return dest
+    os.makedirs(POSTERS, exist_ok=True)
+    return dest if fetch_artwork(api, Artwork.url(item["id"], "poster"), dest) else None
+
+
 def play(item_id, from_start=False):
     api = Api()
     item = api.get(f"/api/items/{item_id}")
@@ -171,6 +187,9 @@ def play(item_id, from_start=False):
             f"--http-header-fields=Authorization: Bearer {api.token}"]
     if start:
         args.append(f"--start={start}")
+    cover = cover_file(api, item)
+    if cover:
+        args.append(f"--cover-art-files-append={cover}")
     args.append(f"{api.server}/api/items/{item_id}/stream")
     proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     continuous, last = 0, pos
@@ -237,6 +256,35 @@ def epcode(it):
 
 # ── artwork cache ────────────────────────────────────────────────────────────
 
+def fetch_artwork(api, url, dest):
+    """Download one image to dest, small. Returns whether that worked."""
+    vips = shutil.which("vipsthumbnail")
+    part = dest + ".part"
+    try:
+        data = api.call("GET", url, raw=True)
+        with open(part, "wb") as fh:
+            fh.write(data)
+        # An older server ignores ?w= and sends the original (~460 KB on
+        # average): shrink it here if vips is around, else keep it as is.
+        if len(data) > 120_000 and vips:
+            small = dest + ".small.jpg"
+            r = subprocess.run([vips, part, "--size", f"{THUMB_W}x>", "-o", small + "[Q=82,strip]"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=30, check=False)
+            if r.returncode == 0 and os.path.exists(small):
+                os.replace(small, part)
+        os.replace(part, dest)
+        Artwork.drop_older(dest)
+        return True
+    except Exception:  # noqa: BLE001 - a missing poster just shows a tile
+        for p in (part, dest + ".small.jpg"):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        return False
+
+
 class Artwork:
     """Lazily downloads artwork from the server into POSTERS.
 
@@ -255,7 +303,6 @@ class Artwork:
         self.tried = set()                # keys requested this run, done or failed
         self.batch = threading.local()    # per-thread list of keys from the current build
         self.dirty = False
-        self.vips = shutil.which("vipsthumbnail")
         os.makedirs(POSTERS, exist_ok=True)
         self.prune()  # before any worker could be writing a .part file
         for _ in range(WORKERS):
@@ -266,6 +313,10 @@ class Artwork:
         # mtime in the name: a changed image on the server is a new file here
         return os.path.join(POSTERS, f"{kind}-{item_id}-{mtime or 0}-w{THUMB_W}.jpg")
 
+    @staticmethod
+    def url(item_id, image):
+        return f"/api/items/{item_id}/image/{image}?w={THUMB_W}"
+
     def get(self, kind, item_id, mtime, image="poster"):
         dest = self.path(kind, item_id, mtime)
         if os.path.exists(dest):
@@ -275,7 +326,7 @@ class Artwork:
             if key in self.tried:
                 return None
             if key not in self.jobs:
-                self.jobs[key] = (f"/api/items/{item_id}/image/{image}?w={THUMB_W}", dest)
+                self.jobs[key] = (self.url(item_id, image), dest)
         if not hasattr(self.batch, "keys"):
             self.batch.keys = []
         self.batch.keys.append(key)
@@ -302,7 +353,7 @@ class Artwork:
                     continue
                 self.tried.add(key)
                 url, dest = self.jobs[key]
-            ok = self.download(url, dest)
+            ok = fetch_artwork(self.api, url, dest)
             with self.cond:
                 self.jobs.pop(key, None)
                 if ok and not self.dirty:
@@ -313,32 +364,6 @@ class Artwork:
         with self.cond:
             self.dirty = False
         self.on_ready()
-
-    def download(self, url, dest):
-        part = dest + ".part"
-        try:
-            data = self.api.call("GET", url, raw=True)
-            with open(part, "wb") as fh:
-                fh.write(data)
-            # An older server ignores ?w= and sends the original (~460 KB on
-            # average): shrink it here if vips is around, else keep it as is.
-            if len(data) > 120_000 and self.vips:
-                small = dest + ".small.jpg"
-                r = subprocess.run([self.vips, part, "--size", f"{THUMB_W}x>", "-o", small + "[Q=82,strip]"],
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL, timeout=30, check=False)
-                if r.returncode == 0 and os.path.exists(small):
-                    os.replace(small, part)
-            os.replace(part, dest)
-            self.drop_older(dest)
-            return True
-        except Exception:  # noqa: BLE001 - a missing poster just shows a tile
-            for p in (part, dest + ".small.jpg"):
-                try:
-                    os.unlink(p)
-                except OSError:
-                    pass
-            return False
 
     @staticmethod
     def drop_older(dest):
