@@ -119,7 +119,7 @@ class Api:
 # ── playback (runs detached, outlives doit) ──────────────────────────────────
 
 def finished(pos, dur):
-    return dur > 0 and pos > 0 and (dur - pos <= 90_000 or pos * 100 >= dur * 92)
+    return dur > 0 and pos > 0 and (dur - pos <= 90_000 or pos * 100 >= dur * 85)
 
 
 def mpv_query(sock_path, prop):
@@ -208,11 +208,8 @@ def play(item_id, from_start=False):
             delta = pos - last
             continuous = continuous + delta if 0 <= delta <= 22_000 else 0
             last = pos
-            save("play", continuous=continuous)
-    done = finished(pos, dur)
-    if done:
-        pos = dur
-    save("stop", completed=done, continuous=continuous)
+            save("play", completed=finished(pos, dur), continuous=continuous)
+    save("stop", completed=finished(pos, dur), continuous=continuous)
     try:
         os.unlink(sock_path)
     except OSError:
@@ -698,7 +695,7 @@ class Provider:
                 dur = next((m.get("durationMs") for m in self.lib["movies"] if m["id"] == item_id), None) or \
                     (self.progress().get(item_id) or {}).get("durationMs") or 1
                 self.api.call("PUT", f"/api/items/{item_id}/progress", {"positionMs": dur, "durationMs": dur,
-                                                                       "completed": True, "state": "stop",
+                                                                       "completed": True, "state": "manual",
                                                                        "continuousMs": 0})
             elif action == "unwatched":
                 self.api.call("DELETE", f"/api/items/{item_id}/progress")
