@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-# doit-plugin = { name = "windows", description = "niri windows, live", prefix = "w ", icon = "preferences-system-windows" }
-"""doit window switcher for niri.
+# doit-plugin = { name = "windows", description = "Windows on niri and Umbriel, live", prefix = "w ", icon = "preferences-system-windows" }
+"""doit window switcher for niri and Umbriel.
 
-Talks to niri's IPC socket directly: the list is live (windows opening,
+Talks to the compositor's IPC socket directly: the list is live (windows opening,
 closing, retitling or turning urgent update it while it's open), and actions
 take effect without spawning anything.
 
@@ -30,6 +30,11 @@ search instead), in niri's config:
       Alt+Shift+Tab { spawn "~/.config/doit/providers/niri-windows" "--switcher" "prev"; }
       Mod+W { spawn "~/.config/doit/providers/niri-windows" "--launch"; }
   }
+
+In Umbriel's:
+
+  "Alt+Tab" = "spawn ~/.config/doit/providers/niri-windows --switcher"
+  "Alt+Shift+Tab" = "spawn ~/.config/doit/providers/niri-windows --switcher prev"
 """
 
 import json
@@ -38,22 +43,42 @@ import socket
 import sys
 import threading
 
-# ── niri IPC ─────────────────────────────────────────────────────────────────
+# ── compositor IPC ───────────────────────────────────────────────────────────
 
-def niri_connect():
+def connect(var):
     s = socket.socket(socket.AF_UNIX)
-    s.connect(os.environ["NIRI_SOCKET"])
+    s.connect(os.environ[var])
     return s, s.makefile("rwb")
+
+
+def answers(var):
+    """Whether the compositor is running; the variable alone may be left over
+    from an earlier session."""
+    try:
+        connect(var)[0].close()
+        return True
+    except (KeyError, OSError):
+        return False
 
 
 def action(**act):
     """One action over its own connection; returns niri's error, if any."""
-    s, f = niri_connect()
+    s, f = connect("NIRI_SOCKET")
     try:
         f.write((json.dumps({"Action": act}) + "\n").encode())
         f.flush()
         reply = json.loads(f.readline() or b"{}")
         return reply.get("Err")
+    finally:
+        s.close()
+
+
+def umbriel_action(name, **args):
+    s, f = connect("UMBRIEL_SOCKET")
+    try:
+        f.write((json.dumps({"cmd": "action", "action": name, **args}) + "\n").encode())
+        f.flush()
+        return json.loads(f.readline() or b"{}").get("err")
     finally:
         s.close()
 
@@ -113,6 +138,8 @@ def app_info(app_id, index):
 # ── the mode ─────────────────────────────────────────────────────────────────
 
 class Switcher:
+    compositor = "niri"
+
     def __init__(self):
         self.lock = threading.Lock()
         self.windows = {}
@@ -129,7 +156,7 @@ class Switcher:
 
     # live state from niri's event stream
     def follow(self):
-        s, f = niri_connect()
+        s, f = connect("NIRI_SOCKET")
         f.write(b'"EventStream"\n')
         f.flush()
         f.readline()  # {"Ok":"Handled"}
@@ -254,7 +281,63 @@ class Switcher:
                 if a.get("id"):
                     err = self.activate(a["id"], a.get("action"))
                     if err:
-                        self.emit({"message": f"niri: {err}"})
+                        self.emit({"message": f"{self.compositor}: {err}"})
+
+
+class UmbrielSwitcher(Switcher):
+    compositor = "Umbriel"
+
+    def follow(self):
+        s, f = connect("UMBRIEL_SOCKET")
+        f.write(b'{"cmd":"subscribe","events":["workspaces","windows"]}\n')
+        f.flush()
+        for line in f:
+            msg = json.loads(line)
+            data = msg.get("data")
+            if msg.get("event") == "workspaces":
+                self.workspaces = {
+                    w["id"]: {"id": w["id"], "idx": w["index"], "output": w["output"],
+                              "name": w["name"] if w.get("named") else None,
+                              "is_active": w.get("active", False), "is_focused": w.get("focused", False)}
+                    for w in data}
+            elif msg.get("event") == "windows":
+                # all of them each time, the most recently focused first
+                self.windows = {
+                    w["id"]: {"id": w["id"], "app_id": w["app_id"], "title": w["title"],
+                              "workspace_id": w["workspace"] or None,
+                              "is_floating": w["floating"], "is_urgent": w["urgent"],
+                              "focus_timestamp": {"secs": -i}}
+                    for i, w in enumerate(data)}
+                self.focused = data[0]["id"] if data else None
+            else:
+                continue
+            if self.windows and self.workspaces:
+                self.ready.set()
+                self.emit({"items": self.items()})
+
+    def activate(self, wid, act):
+        act = act or "focus"
+        if act == "focus":
+            return umbriel_action("window-focus", window=wid)
+        if act == "close":
+            return umbriel_action("window-close", window=wid)
+        if act == "float":
+            return umbriel_action("window-toggle-floating", window=wid)
+        if act == "fullscreen":
+            return umbriel_action("window-focus", window=wid) or umbriel_action("window-toggle-fullscreen")
+        # only the focused window can be moved, so focus it first, then go back
+        back = self.focused
+        if act.startswith("out:"):
+            ws = next((w for w in self.workspaces.values() if w["output"] == act[4:] and w["is_active"]), None)
+        else:
+            ws = self.workspaces.get(self.current_ws() if act == "here" else act[3:])
+        if not ws:
+            return "that workspace is gone"
+        move = "window-move-to-workspace" if act == "here" else "window-move-to-workspace-silent"
+        err = umbriel_action("window-focus", window=wid) or umbriel_action(move, workspace=ws["idx"], output=ws["output"])
+        if act != "here" and back and back != wid:
+            umbriel_action("window-focus", window=back)
+        return err
 
 
 def main():
@@ -268,11 +351,13 @@ def main():
     elif args[:1] in (["-h"], ["--help"]):
         print(__doc__.strip())
     else:
-        if "NIRI_SOCKET" not in os.environ:
-            print(json.dumps({"title": "niri is not running", "icon": "dialog-error"}))
+        mode = next((m for var, m in (("NIRI_SOCKET", Switcher), ("UMBRIEL_SOCKET", UmbrielSwitcher))
+                     if answers(var)), None)
+        if not mode:
+            print(json.dumps({"title": "Neither niri nor Umbriel is running", "icon": "dialog-error"}))
             return
         try:
-            Switcher().run()
+            mode().run()
         except (BrokenPipeError, KeyboardInterrupt):
             pass
 

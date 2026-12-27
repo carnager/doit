@@ -252,8 +252,9 @@ PipeWire or PulseAudio. Hidden outputs are kept in
 
 ### niri-windows
 
-A window switcher for niri. It follows niri's IPC event stream, so the list
-updates live while open, and acts over the socket without spawning `niri msg`.
+A window switcher for niri and Umbriel. It follows the compositor's IPC event
+stream, so the list updates live while open, and acts over the socket without
+spawning anything.
 
 - **Order:** windows in most-recently-used order, with app names and icons
   resolved from desktop entries, plus workspace and output, floating and
@@ -272,6 +273,13 @@ binds {
     Alt+Tab       { spawn "~/.config/doit/providers/niri-windows" "--switcher"; }
     Alt+Shift+Tab { spawn "~/.config/doit/providers/niri-windows" "--switcher" "prev"; }
 }
+```
+
+In Umbriel's config:
+
+```toml
+"Alt+Tab" = "spawn ~/.config/doit/providers/niri-windows --switcher"
+"Alt+Shift+Tab" = "spawn ~/.config/doit/providers/niri-windows --switcher prev"
 ```
 
 ### emoji
