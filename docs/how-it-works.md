@@ -252,13 +252,15 @@ PipeWire or PulseAudio. Hidden outputs are kept in
 
 ### windows
 
-A window switcher for niri and Umbriel. It follows the compositor's IPC event
+A window switcher for niri, Umbriel, sway and Hyprland. It follows the compositor's IPC event
 stream, so the list updates live while open, and acts over the socket without
 spawning anything.
 
 - **Order:** windows in most-recently-used order, with app names and icons
   resolved from desktop entries, plus workspace and output, floating and
-  urgent.
+  urgent. sway keeps the focus order per workspace only, so there the current
+  workspace's windows come first, then those of the one before it. Hyprland
+  doesn't say which windows are urgent.
 - **Alt+Tab:** `windows --switcher`. Hold Alt and tap Tab to cycle;
   release Alt to switch. A quick tap jumps straight back to the previous
   window. Hold without cycling for a moment, then let go: the switcher stays
@@ -280,6 +282,20 @@ In Umbriel's config:
 ```toml
 "Alt+Tab" = "spawn ~/.config/doit/providers/windows --switcher"
 "Alt+Shift+Tab" = "spawn ~/.config/doit/providers/windows --switcher prev"
+```
+
+In sway's:
+
+```
+bindsym Mod1+Tab exec ~/.config/doit/providers/windows --switcher
+bindsym Mod1+Shift+Tab exec ~/.config/doit/providers/windows --switcher prev
+```
+
+In Hyprland's:
+
+```lua
+hl.bind("ALT + Tab", hl.dsp.exec_cmd("~/.config/doit/providers/windows --switcher"))
+hl.bind("ALT + SHIFT + Tab", hl.dsp.exec_cmd("~/.config/doit/providers/windows --switcher prev"))
 ```
 
 ### emoji

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# doit-plugin = { description = "Windows on niri and Umbriel, live", prefix = "w ", icon = "preferences-system-windows" }
-"""doit window switcher for niri and Umbriel.
+# doit-plugin = { description = "Switch between windows, live", prefix = "w ", icon = "preferences-system-windows" }
+"""doit window switcher for niri, Umbriel, sway and Hyprland.
 
 Talks to the compositor's IPC socket directly: the list is live (windows opening,
 closing, retitling or turning urgent update it while it's open), and actions
@@ -35,35 +35,39 @@ In Umbriel's:
 
   "Alt+Tab" = "spawn ~/.config/doit/providers/windows --switcher"
   "Alt+Shift+Tab" = "spawn ~/.config/doit/providers/windows --switcher prev"
+
+In sway's:
+
+  bindsym Mod1+Tab exec ~/.config/doit/providers/windows --switcher
+  bindsym Mod1+Shift+Tab exec ~/.config/doit/providers/windows --switcher prev
+
+In Hyprland's:
+
+  hl.bind("ALT + Tab", hl.dsp.exec_cmd("~/.config/doit/providers/windows --switcher"))
+  hl.bind("ALT + SHIFT + Tab", hl.dsp.exec_cmd("~/.config/doit/providers/windows --switcher prev"))
+
+sway keeps the focus order per workspace, not across them: the windows of the
+current workspace come first, then those of the one before it.
 """
 
 import json
 import os
 import socket
+import struct
 import sys
 import threading
 
 # ── compositor IPC ───────────────────────────────────────────────────────────
 
-def connect(var):
+def connect(path):
     s = socket.socket(socket.AF_UNIX)
-    s.connect(os.environ[var])
+    s.connect(path)
     return s, s.makefile("rwb")
-
-
-def answers(var):
-    """Whether the compositor is running; the variable alone may be left over
-    from an earlier session."""
-    try:
-        connect(var)[0].close()
-        return True
-    except (KeyError, OSError):
-        return False
 
 
 def action(**act):
     """One action over its own connection; returns niri's error, if any."""
-    s, f = connect("NIRI_SOCKET")
+    s, f = connect(os.environ["NIRI_SOCKET"])
     try:
         f.write((json.dumps({"Action": act}) + "\n").encode())
         f.flush()
@@ -74,11 +78,51 @@ def action(**act):
 
 
 def umbriel_action(name, **args):
-    s, f = connect("UMBRIEL_SOCKET")
+    s, f = connect(os.environ["UMBRIEL_SOCKET"])
     try:
         f.write((json.dumps({"cmd": "action", "action": name, **args}) + "\n").encode())
         f.flush()
         return json.loads(f.readline() or b"{}").get("err")
+    finally:
+        s.close()
+
+
+SWAY_COMMAND, SWAY_WORKSPACES, SWAY_SUBSCRIBE, SWAY_TREE = 0, 1, 2, 4
+
+
+def sway_send(f, kind, body=""):
+    body = body.encode()
+    f.write(b"i3-ipc" + struct.pack("=II", len(body), kind) + body)
+    f.flush()
+
+
+def sway_read(f):
+    """The next message, None once sway hangs up."""
+    head = f.read(14)
+    if len(head) < 14:
+        return None
+    return json.loads(f.read(struct.unpack("=II", head[6:])[0]))
+
+
+def sway(kind, body=""):
+    s, f = connect(os.environ["SWAYSOCK"])
+    try:
+        sway_send(f, kind, body)
+        return sway_read(f)
+    finally:
+        s.close()
+
+
+def hyprland_path(name):
+    return os.path.join(os.environ["XDG_RUNTIME_DIR"], "hypr", os.environ["HYPRLAND_INSTANCE_SIGNATURE"], name)
+
+
+def hyprland(request):
+    s, f = connect(hyprland_path(".socket.sock"))
+    try:
+        f.write(request.encode())
+        f.flush()
+        return f.read().decode(errors="replace")
     finally:
         s.close()
 
@@ -140,6 +184,19 @@ def app_info(app_id, index):
 class Switcher:
     compositor = "niri"
 
+    @staticmethod
+    def socket():
+        return os.environ["NIRI_SOCKET"]
+
+    @classmethod
+    def running(cls):
+        """The variable alone may be left over from an earlier session."""
+        try:
+            connect(cls.socket())[0].close()
+            return True
+        except (KeyError, OSError):
+            return False
+
     def __init__(self):
         self.lock = threading.Lock()
         self.windows = {}
@@ -156,7 +213,7 @@ class Switcher:
 
     # live state from niri's event stream
     def follow(self):
-        s, f = connect("NIRI_SOCKET")
+        s, f = connect(os.environ["NIRI_SOCKET"])
         f.write(b'"EventStream"\n')
         f.flush()
         f.readline()  # {"Ok":"Handled"}
@@ -200,7 +257,7 @@ class Switcher:
         if not ws:
             return "floating" if ws_id is None else f"workspace {ws_id}"
         label = ws.get("name") or f"workspace {ws['idx']}"
-        if len({w.get("output") for w in self.workspaces.values()}) > 1 and ws.get("output"):
+        if len({w["output"] for w in self.workspaces.values() if w.get("output")}) > 1 and ws.get("output"):
             label += f" on {ws['output']}"
         return label
 
@@ -234,7 +291,7 @@ class Switcher:
             if ws != here and here is not None:
                 acts.insert(1, {"title": "Bring to this workspace", "id": "here", "icon": "go-down"})
             for other in sorted(self.workspaces.values(), key=lambda x: (x.get("output") or "", x["idx"])):
-                if other["id"] != ws:
+                if other["id"] != ws and not other.get("special"):
                     acts.append({"title": f"Move to {self.ws_label(other['id'])}", "id": f"ws:{other['id']}",
                                  "icon": "go-jump", "keep_open": True})
             for o in outputs:
@@ -284,60 +341,213 @@ class Switcher:
                         self.emit({"message": f"{self.compositor}: {err}"})
 
 
-class UmbrielSwitcher(Switcher):
-    compositor = "Umbriel"
+class RecentSwitcher(Switcher):
+    """For compositors whose state comes as a whole, the windows most recently
+    focused first. Workspaces are "special" if windows can't be sent there."""
+    last = None
 
-    def follow(self):
-        s, f = connect("UMBRIEL_SOCKET")
-        f.write(b'{"cmd":"subscribe","events":["workspaces","windows"]}\n')
-        f.flush()
-        for line in f:
-            msg = json.loads(line)
-            data = msg.get("data")
-            if msg.get("event") == "workspaces":
-                self.workspaces = {
-                    w["id"]: {"id": w["id"], "idx": w["index"], "output": w["output"],
-                              "name": w["name"] if w.get("named") else None,
-                              "is_active": w.get("active", False), "is_focused": w.get("focused", False)}
-                    for w in data}
-            elif msg.get("event") == "windows":
-                # all of them each time, the most recently focused first
-                self.windows = {
-                    w["id"]: {"id": w["id"], "app_id": w["app_id"], "title": w["title"],
-                              "workspace_id": w["workspace"] or None,
-                              "is_floating": w["floating"], "is_urgent": w["urgent"],
-                              "focus_timestamp": {"secs": -i}}
-                    for i, w in enumerate(data)}
-                self.focused = data[0]["id"] if data else None
-            else:
-                continue
-            if self.windows and self.workspaces:
-                self.ready.set()
-                self.emit({"items": self.items()})
+    def show(self, windows, workspaces):
+        self.workspaces = {w["id"]: w for w in workspaces}
+        self.windows = {w["id"]: {**w, "focus_timestamp": {"secs": -i}} for i, w in enumerate(windows)}
+        # on an empty workspace, nothing is focused
+        self.focused = windows[0]["id"] if windows and self.is_current(windows[0]) else None
+        items = self.items()
+        if items != self.last:
+            self.last = items
+            self.ready.set()
+            self.emit({"items": items})
+
+    def is_current(self, w):
+        """Whether the most recent window has the focus still. doit's popup may
+        have it for now, so go by the workspace."""
+        return self.workspaces.get(w["workspace_id"], {}).get("is_focused", False)
+
+    def target(self, act):
+        """The workspace a move goes to; for an output, the one it shows."""
+        if act.startswith("out:"):
+            return next((w for w in self.workspaces.values()
+                         if w["output"] == act[4:] and w["is_active"] and not w.get("special")), None)
+        return self.workspaces.get(self.current_ws() if act == "here" else act[3:])
 
     def activate(self, wid, act):
-        act = act or "focus"
-        if act == "focus":
-            return umbriel_action("window-focus", window=wid)
-        if act == "close":
-            return umbriel_action("window-close", window=wid)
-        if act == "float":
-            return umbriel_action("window-toggle-floating", window=wid)
-        if act == "fullscreen":
-            return umbriel_action("window-focus", window=wid) or umbriel_action("window-toggle-fullscreen")
+        if act in (None, "close", "float", "fullscreen"):
+            return getattr(self, act or "focus")(wid)
+        ws = self.target(act)
+        return self.move(wid, ws, act == "here") if ws else "that workspace is gone"
+
+
+class UmbrielSwitcher(RecentSwitcher):
+    compositor = "Umbriel"
+
+    @staticmethod
+    def socket():
+        return os.environ["UMBRIEL_SOCKET"]
+
+    def follow(self):
+        s, f = connect(self.socket())
+        f.write(b'{"cmd":"subscribe","events":["workspaces","windows"]}\n')
+        f.flush()
+        state = {}
+        for line in f:
+            msg = json.loads(line)
+            state[msg.get("event")] = msg.get("data")
+            if "windows" in state and "workspaces" in state:
+                self.show([{"id": w["id"], "app_id": w["app_id"], "title": w["title"],
+                            "workspace_id": w["workspace"] or None,
+                            "is_floating": w["floating"], "is_urgent": w["urgent"],
+                            "is_focused": w["focused"]} for w in state["windows"]],
+                          [{"id": w["id"], "idx": w["index"], "output": w["output"],
+                            "name": w["name"] if w.get("named") else None,
+                            "is_active": w["active"], "is_focused": w["focused"]} for w in state["workspaces"]])
+
+    def is_current(self, w):
+        # Umbriel keeps a focused window per output, and "focused" on workspaces
+        # doesn't follow a window focused on another one
+        ws = self.workspaces.get(w["workspace_id"])
+        return w["is_focused"] and (not ws or ws["is_active"])
+
+    def focus(self, wid):
+        return umbriel_action("window-focus", window=wid)
+
+    def close(self, wid):
+        return umbriel_action("window-close", window=wid)
+
+    def float(self, wid):
+        return umbriel_action("window-toggle-floating", window=wid)
+
+    def fullscreen(self, wid):
+        return self.focus(wid) or umbriel_action("window-toggle-fullscreen")
+
+    def move(self, wid, ws, follow):
         # only the focused window can be moved, so focus it first, then go back
         back = self.focused
-        if act.startswith("out:"):
-            ws = next((w for w in self.workspaces.values() if w["output"] == act[4:] and w["is_active"]), None)
-        else:
-            ws = self.workspaces.get(self.current_ws() if act == "here" else act[3:])
-        if not ws:
-            return "that workspace is gone"
-        move = "window-move-to-workspace" if act == "here" else "window-move-to-workspace-silent"
-        err = umbriel_action("window-focus", window=wid) or umbriel_action(move, workspace=ws["idx"], output=ws["output"])
-        if act != "here" and back and back != wid:
-            umbriel_action("window-focus", window=back)
+        name = "window-move-to-workspace" if follow else "window-move-to-workspace-silent"
+        err = self.focus(wid) or umbriel_action(name, workspace=ws["idx"], output=ws["output"])
+        if not follow and back and back != wid:
+            self.focus(back)
         return err
+
+
+class SwaySwitcher(RecentSwitcher):
+    compositor = "sway"
+
+    @staticmethod
+    def socket():
+        return os.environ["SWAYSOCK"]
+
+    def follow(self):
+        s, f = connect(self.socket())
+        sway_send(f, SWAY_SUBSCRIBE, '["window","workspace","output"]')
+        while sway_read(f) is not None:     # the first is the subscription's reply
+            self.show(*self.state())
+
+    def state(self):
+        workspaces = [{"id": str(w["id"]), "idx": w["num"], "output": w["output"],
+                       "name": w["name"] if w["name"] != str(w["num"]) else None,
+                       "is_active": w["visible"], "is_focused": w["focused"]} for w in sway(SWAY_WORKSPACES)]
+        windows = []
+
+        def walk(node, ws):
+            if node["type"] == "workspace":
+                ws = str(node["id"])
+                if node["name"] == "__i3_scratch":
+                    workspaces.append({"id": ws, "idx": -1, "output": None, "name": "scratchpad", "special": True,
+                                       "is_active": False, "is_focused": False})
+            kids = node.get("nodes", []) + node.get("floating_nodes", [])
+            if not kids and node.get("pid"):
+                windows.append({"id": str(node["id"]), "title": node.get("name"), "workspace_id": ws,
+                                "app_id": node.get("app_id") or (node.get("window_properties") or {}).get("class"),
+                                "is_floating": node["type"] == "floating_con", "is_urgent": node.get("urgent")})
+            # "focus" has the children's ids, the most recently focused first
+            order = {id: i for i, id in enumerate(node.get("focus", []))}
+            for kid in sorted(kids, key=lambda k: order.get(k["id"], len(order))):
+                walk(kid, ws)
+        walk(sway(SWAY_TREE), None)
+        return windows, workspaces
+
+    def command(self, wid, cmd):
+        for reply in sway(SWAY_COMMAND, f"[con_id={wid}] {cmd}") or []:
+            if not reply.get("success"):
+                return reply.get("error") or "that didn't work"
+        return None
+
+    def focus(self, wid):
+        return self.command(wid, "focus")
+
+    def close(self, wid):
+        return self.command(wid, "kill")
+
+    def float(self, wid):
+        return self.command(wid, "floating toggle")
+
+    def fullscreen(self, wid):
+        return self.command(wid, "focus, fullscreen toggle")
+
+    def move(self, wid, ws, follow):
+        # sway takes off the quotes, but leaves escapes alone
+        return self.command(wid, f'move --no-auto-back-and-forth container to workspace "{ws["name"] or ws["idx"]}"'
+                                 + (", focus" if follow else ""))
+
+
+class HyprlandSwitcher(RecentSwitcher):
+    compositor = "Hyprland"
+
+    @staticmethod
+    def socket():
+        return hyprland_path(".socket2.sock")
+
+    def follow(self):
+        s, f = connect(self.socket())
+        self.show(*self.state())
+        for _ in f:     # whatever happened, one line each
+            self.show(*self.state())
+
+    def state(self):
+        clients, spaces, monitors = (json.loads(hyprland(f"j/{q}")) for q in ("clients", "workspaces", "monitors"))
+        active, focused = set(), set()
+        for m in monitors:
+            shown = {m["activeWorkspace"]["name"], m["specialWorkspace"]["name"]}
+            active |= shown
+            if m["focused"]:
+                focused |= shown
+        # by name: named and special ones have a negative id, or none
+        workspaces = [{"id": w["name"], "idx": max(w.get("id") or 0, 0), "output": w["monitor"],
+                       "name": w["name"] if w["name"] != str(w.get("id")) else None,
+                       "special": w["name"].startswith("special:"),
+                       "is_active": w["name"] in active, "is_focused": w["name"] in focused} for w in spaces]
+        windows = [{"id": w["address"], "app_id": w["class"] or w["initialClass"], "title": w["title"],
+                    "workspace_id": w["workspace"]["name"], "is_floating": w["floating"]}
+                   for w in sorted(clients, key=lambda w: w["focusHistoryID"]) if w["mapped"]]
+        return windows, workspaces
+
+    def dispatch(self, lua, classic):
+        """Newer versions take Lua, older ones "name args"."""
+        reply = hyprland(f"dispatch hl.dsp.{lua}").strip()
+        if "invalid dispatcher" in reply.lower():
+            reply = hyprland(f"dispatch {classic}").strip()
+        return None if reply == "ok" else reply.split("\n")[0]
+
+    def focus(self, wid):
+        return self.dispatch(f'focus({{window="address:{wid}"}})', f"focuswindow address:{wid}")
+
+    def close(self, wid):
+        return self.dispatch(f'window.close({{window="address:{wid}"}})', f"closewindow address:{wid}")
+
+    def float(self, wid):
+        return self.dispatch(f'window.float({{window="address:{wid}",action="toggle"}})', f"togglefloating address:{wid}")
+
+    def fullscreen(self, wid):
+        return self.focus(wid) or self.dispatch(
+            f'window.fullscreen({{window="address:{wid}",action="toggle"}})', "fullscreen 0")
+
+    def move(self, wid, ws, follow):
+        name = ws["name"] or str(ws["idx"])
+        if ws["name"] and not ws.get("special"):
+            name = f"name:{name}"
+        return self.dispatch(
+            f'window.move({{workspace={json.dumps(name, ensure_ascii=False)},window="address:{wid}",'
+            f'follow={"true" if follow else "false"}}})',
+            f"movetoworkspace{'' if follow else 'silent'} {name},address:{wid}")
 
 
 def main():
@@ -351,10 +561,10 @@ def main():
     elif args[:1] in (["-h"], ["--help"]):
         print(__doc__.strip())
     else:
-        mode = next((m for var, m in (("NIRI_SOCKET", Switcher), ("UMBRIEL_SOCKET", UmbrielSwitcher))
-                     if answers(var)), None)
+        mode = next((m for m in (Switcher, UmbrielSwitcher, SwaySwitcher, HyprlandSwitcher) if m.running()), None)
         if not mode:
-            print(json.dumps({"title": "Neither niri nor Umbriel is running", "icon": "dialog-error"}))
+            print(json.dumps({"title": "No supported compositor", "icon": "dialog-error",
+                              "subtitle": "This works on niri, Umbriel, sway and Hyprland"}))
             return
         try:
             mode().run()
