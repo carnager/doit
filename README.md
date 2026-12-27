@@ -45,6 +45,7 @@ it on, Tab on one that's on turns it off. No config file to edit;
 | `b ` | bahn | train connections and departures from [Transitous](https://transitous.org) |
 | `wx ` | weather | now, hourly and ten days from [Open-Meteo](https://open-meteo.com) |
 | `mi ` | mirror | mirror your screen onto an external monitor with [wl-mirror](https://github.com/Ferdi265/wl-mirror) |
+| `a ` | sinker | move apps between audio outputs, the focused one first |
 | `?` | help | every mode and its trigger; turn modes on and off |
 
 <img src="docs/emoji.png" width="60%">

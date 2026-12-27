@@ -90,6 +90,11 @@ exec = "mirror"
 prefix = "mi "
 
 [[provider]]
+name = "sinker"
+exec = "sinker"
+prefix = "a "
+
+[[provider]]
 name = "emoji"
 exec = "emoji"
 prefix = ":"

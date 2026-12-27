@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+# doit-plugin = { description = "Move apps between audio outputs", prefix = "a ", icon = "audio-speakers" }
+"""doit mode for moving an app's audio to another output (sink).
+
+  Apps      the ones with audio, the focused window's app first. Enter picks a
+            sink, Tab moves it to one directly.
+  Sinks     Enter moves. Tab moves and makes it the default, or hides it.
+            ← goes back.
+
+Sinks you never use can be hidden from the last row of the apps. When only one
+other sink is left to move to, there's nothing to pick: Enter moves there right
+away. Hidden sinks are kept in ~/.local/share/doit/sinker.json.
+
+The list is live: streams that start or stop while it's open show up or go
+away. The focused window comes from niri, Umbriel, sway or Hyprland; elsewhere
+the apps are just listed. Its audio is found by process (so mpv inside a
+terminal counts as that terminal) or, failing that, by app name.
+
+Needs pactl (libpulse), and PipeWire's pw-dump to match more apps to windows.
+
+As a launcher mode:
+
+  [[provider]]
+  name = "sinker"
+  exec = "sinker"
+  prefix = "a "
+
+or on its own, from a keybind:
+
+  sinker --launch             the apps
+  sinker --launch --focused   straight to the sinks for the focused window's app
+  sinker --launch --all       straight to the sinks for every app
+  sinker --launch --sinks     show or hide sinks
+
+With one other sink to move to, --focused and --all move without opening doit.
+"""
+
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+
+SCOPE = "@"          # "@123 " = the sinks for stream 123, "@all " = for all
+ALL = "all"
+MANAGE = "sinks"     # "@sinks " = show or hide sinks
+
+STORE = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+                     "doit", "sinker.json")
+
+
+def run(*argv):
+    """A command's output, "" if it's missing or fails."""
+    try:
+        out = subprocess.run(argv, capture_output=True, text=True, timeout=3)
+        return out.stdout if out.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def run_json(*argv):
+    try:
+        return json.loads(run(*argv))
+    except ValueError:
+        return None
+
+
+# ── PipeWire ─────────────────────────────────────────────────────────────────
+
+def pactl_json(*args):
+    return run_json("pactl", "-f", "json", *args) or []
+
+
+def client_props():
+    """PipeWire client id → props. Streams often leave out the pid, their
+    client has it."""
+    return {o["id"]: (o.get("info") or {}).get("props") or {}
+            for o in run_json("pw-dump") or [] if o.get("type") == "PipeWire:Interface:Client"}
+
+
+def pid_runs(pid, binary):
+    """Whether host process `pid` is `binary` (by name or executable)."""
+    try:
+        with open(f"/proc/{pid}/comm") as fh:
+            if binary.startswith(fh.read().strip()[:15]):
+                return True
+        return os.path.basename(os.readlink(f"/proc/{pid}/exe")) == binary
+    except OSError:
+        return False
+
+
+def streams():
+    clients = client_props()
+    out = []
+    for s in pactl_json("list", "sink-inputs"):
+        p = s.get("properties", {})
+        # combine-sink and loopback internals, and streams that refuse to move
+        if p.get("node.link-group") or p.get("node.dont-move") == "true":
+            continue
+        try:
+            c = clients.get(int(p.get("client.id", -1)), {})
+        except ValueError:
+            c = {}
+
+        def get(key):
+            return p.get(key) or c.get(key) or c.get(key.replace("_", "-"))
+
+        pid = get("application.process.id")
+        binary = get("application.process.binary")
+        # flatpaks report the pid inside their sandbox; on the host that
+        # number is some other process, so only trust it if the name fits
+        if str(pid or "").isdigit() and binary:
+            if not pid_runs(int(pid), binary):
+                pid = None
+        out.append({
+            "index": s["index"],
+            "sink": s["sink"],
+            "mute": s.get("mute", False),
+            "corked": s.get("corked", False),
+            "app": get("application.name") or get("application.process.binary") or p.get("node.name") or "Unknown",
+            "media": p.get("media.name") or "",
+            "icon": get("application.icon_name"),
+            "pid": int(pid) if str(pid or "").isdigit() else None,
+            "names": {n.lower() for n in (get("application.name"), get("application.id"),
+                                          get("application.process.binary"), p.get("node.name")) if n},
+        })
+    return out
+
+
+def sinks():
+    return [{"index": s["index"], "name": s["name"], "desc": s.get("description") or s["name"]}
+            for s in pactl_json("list", "sinks")]
+
+
+def sink_key(name):
+    """The name a sink is hidden by. Avahi renames a host to "host-2" after a
+    conflict, which must not bring its tunnel back."""
+    return re.sub(r"^(tunnel\.[^.]+?)-\d+(?=\.local\.)", r"\1", name)
+
+
+def load_hidden():
+    try:
+        with open(STORE) as fh:
+            return set(json.load(fh)["hidden"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return set()
+
+
+def toggle_hidden(name):
+    hidden = load_hidden() ^ {sink_key(name)}
+    os.makedirs(os.path.dirname(STORE), exist_ok=True)
+    tmp = f"{STORE}.{os.getpid()}"
+    with open(tmp, "w") as fh:
+        json.dump({"hidden": sorted(hidden)}, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, STORE)
+
+
+def visible(all_sinks):
+    hidden = load_hidden()
+    return [k for k in all_sinks if sink_key(k["name"]) not in hidden]
+
+
+def only_choice(moving, shown):
+    """The one sink these streams can move to, or None if there's a choice (or
+    nowhere to go). The sink in use only drops out if they're all on it."""
+    used = {s["sink"] for s in moving}
+    left = [k for k in shown if used != {k["index"]}]
+    return left[0] if moving and len(left) == 1 else None
+
+
+def move_streams(moving, sink, make_default=False):
+    for s in moving:
+        run("pactl", "move-sink-input", str(s["index"]), sink)
+    if make_default:
+        run("pactl", "set-default-sink", sink)
+
+
+def default_sink():
+    return run("pactl", "get-default-sink").strip()
+
+
+def sink_icon(name):
+    n = name.lower()
+    if n.startswith("tunnel.") or "raop" in n or "roc" in n:
+        return "network-server"
+    if "hdmi" in n or "displayport" in n:
+        return "video-display"
+    if "headphone" in n or "headset" in n:
+        return "audio-headphones"
+    if "bluez" in n:
+        return "bluetooth"
+    if "combine" in n:
+        return "audio-card"
+    return "audio-speakers"
+
+
+# ── which window is focused, and which one a stream belongs to ───────────────
+#
+# Each compositor's windows as {id, app_id, title, pid}, the most recently
+# focused first. None: not running, or it didn't answer.
+
+def window(id, app_id, title, pid):
+    return {"id": str(id), "app_id": app_id or "", "title": title or "", "pid": pid}
+
+
+def niri():
+    wins = run_json("niri", "msg", "--json", "windows")
+    if wins is None:
+        return None
+
+    def recent(w):
+        t = w.get("focus_timestamp") or {}
+        return (w.get("is_focused", False), t.get("secs", 0), t.get("nanos", 0))
+    return [window(w["id"], w.get("app_id"), w.get("title"), w.get("pid"))
+            for w in sorted(wins, key=recent, reverse=True)]
+
+
+def umbriel():
+    wins = run_json("umbriel", "windows", "--json")     # in that order already
+    if wins is None:
+        return None
+    return [window(w["id"], w.get("app_id"), w.get("title"), w.get("pid")) for w in wins]
+
+
+def sway():
+    tree = run_json("swaymsg", "-t", "get_tree", "-r")
+    if tree is None:
+        return None
+    res = []
+
+    def walk(node):
+        kids = node.get("nodes", []) + node.get("floating_nodes", [])
+        if not kids and node.get("pid"):
+            res.append(window(node["id"], node.get("app_id") or (node.get("window_properties") or {}).get("class"),
+                              node.get("name"), node["pid"]))
+        # "focus" has the children's ids, the most recently focused first
+        order = {id: i for i, id in enumerate(node.get("focus", []))}
+        for kid in sorted(kids, key=lambda k: order.get(k["id"], len(order))):
+            walk(kid)
+    walk(tree)
+    return res
+
+
+def hyprland():
+    wins = run_json("hyprctl", "clients", "-j")
+    if wins is None:
+        return None
+    return [window(w["address"], w.get("class") or w.get("initialClass"), w.get("title"), w.get("pid"))
+            for w in sorted((w for w in wins if w.get("mapped", True)), key=lambda w: w.get("focusHistoryID", 0))]
+
+
+def list_windows():
+    """All windows, the one we came from first. doit's popup takes the focus,
+    so --launch notes the focused window in $SINKER_FOCUS before starting it."""
+    for var, get in (("NIRI_SOCKET", niri), ("UMBRIEL_SOCKET", umbriel), ("SWAYSOCK", sway),
+                     ("HYPRLAND_INSTANCE_SIGNATURE", hyprland)):
+        # a variable left over from another session gets no answer
+        wins = get() if os.environ.get(var) else None
+        if wins is not None:
+            return sorted(wins, key=lambda w: w["id"] != os.environ.get("SINKER_FOCUS"))
+    return []
+
+
+def ancestors(pid):
+    """pid and all its parents."""
+    seen = []
+    while pid and pid > 1 and pid not in seen:
+        seen.append(pid)
+        try:
+            with open(f"/proc/{pid}/stat") as fh:
+                pid = int(fh.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return seen
+
+
+def app_keys(app_id):
+    """'brave-browser' → {'brave-browser', 'brave'}, 'org.gajim.Gajim' → {…, 'gajim'}."""
+    a = (app_id or "").lower()
+    if not a:
+        return set()
+    last = a.rsplit(".", 1)[-1]
+    return {a, last, last.split("-", 1)[0]}
+
+
+def window_for(stream, windows):
+    """The window a stream plays for: by process tree first, then by name. If
+    several fit (one process can own many), the most recently focused."""
+    for pid in ancestors(stream["pid"]):
+        hit = next((w for w in windows if w["pid"] == pid), None)
+        if hit:
+            return hit
+    names = set()
+    for n in stream["names"]:
+        names |= app_keys(n)
+    return next((w for w in windows if app_keys(w["app_id"]) & names), None)
+
+
+# ── the mode ─────────────────────────────────────────────────────────────────
+
+class Sinker:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.query = ""
+        self.view = None       # None = apps, else a stream index or ALL
+        self.windows = list_windows()
+        self.refresh()
+
+    def emit(self, *objs):
+        with self.lock:
+            for o in objs:
+                sys.stdout.write(json.dumps(o, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+    def refresh(self):
+        self.streams = streams()
+        self.sinks = sinks()
+        self.shown = visible(self.sinks)
+        self.default = default_sink()
+        for s in self.streams:
+            s["window"] = window_for(s, self.windows)
+            s["focused"] = bool(s["window"]) and s["window"] is self.windows[0]
+        # focused app first, then the order PipeWire has them in
+        self.streams.sort(key=lambda s: not s["focused"])
+
+    def sink_desc(self, index):
+        return next((k["desc"] for k in self.sinks if k["index"] == index), "?")
+
+    def moving(self, target):
+        return [s for s in self.streams if target == ALL or s["index"] == target]
+
+    def app_enter(self, target, subtitle):
+        """What Enter does on a row of the apps: move, if there's only one sink
+        to move to, else go and pick one."""
+        only = only_choice(self.moving(target), self.shown)
+        if only:
+            return {"verb": "Move", "subtitle": f"{subtitle} → {only['desc']}"}
+        return {"verb": "Choose sink", "subtitle": subtitle, "set_query": f"{SCOPE}{target} "}
+
+    # items
+    def app_items(self):
+        if not self.sinks:
+            return [{"title": "No audio outputs", "subtitle": "Is PipeWire or PulseAudio running?",
+                     "icon": "audio-volume-muted", "sticky": True}]
+        if not self.streams:
+            return [{"title": "Nothing is playing", "icon": "audio-volume-muted", "sticky": True},
+                    self.manage_item()]
+        out = []
+        for s in self.streams:
+            w = s["window"]
+            sub = [f"on {self.sink_desc(s['sink'])}"]
+            if s["media"] and s["media"].lower() not in s["names"] and s["media"] not in ("Playback", "Playback Stream"):
+                sub.insert(0, s["media"])
+            if s["mute"]:
+                sub.append("muted")
+            elif s["corked"]:
+                sub.append("paused")
+            out.append({
+                "id": f"s:{s['index']}",
+                "title": s["app"],
+                "icon": s["icon"] or (w and w["app_id"]) or next(iter(s["names"]), None) or "audio-x-generic",
+                "badge": "focused" if s["focused"] else None,
+                "keywords": sorted(s["names"]) + ([w["title"]] if w and w["title"] else []),
+                **self.app_enter(s["index"], " · ".join(sub)),
+                "actions": [{"title": f"Move to {k['desc']}", "id": f"to:{k['name']}",
+                             "icon": sink_icon(k["name"]), "subtitle": ""}
+                            for k in self.shown if k["index"] != s["sink"]],
+            })
+        if len(self.streams) > 1:
+            out.append({"id": "s:all", "title": "All streams",
+                        "icon": "audio-volume-high", "keywords": ["everything"], **self.app_enter(ALL, f"{len(self.streams)} apps")})
+        out.append(self.manage_item())
+        return out
+
+    def manage_item(self):
+        n = len(self.sinks) - len(self.shown)
+        return {"id": "manage", "title": "Show or hide sinks", "icon": "preferences-system",
+                "subtitle": f"{n} hidden" if n else "", "keywords": ["hidden", "unhide"],
+                "verb": "Open", "set_query": f"{SCOPE}{MANAGE} ", "bias": -100}
+
+    def manage_items(self):
+        shown = {k["index"] for k in self.shown}
+        return [{
+            "id": f"v:{k['name']}",
+            "title": k["desc"],
+            "subtitle": "default" if k["name"] == self.default else "",
+            "icon": sink_icon(k["name"]),
+            "badge": None if k["index"] in shown else "hidden",
+            "verb": "Hide" if k["index"] in shown else "Show",
+            "keep_open": True,
+        } for k in self.sinks]
+
+    def sink_items(self, target):
+        if not self.shown:
+            return [{**self.manage_item(), "title": "All sinks are hidden", "sticky": True}]
+        current = None if target == ALL else next(
+            (s["sink"] for s in self.streams if s["index"] == target), None)
+        out = []
+        for k in self.shown:
+            badge = "current" if k["index"] == current else ("default" if k["name"] == self.default else None)
+            out.append({
+                "id": f"m:{target}:{k['name']}",
+                "title": k["desc"],
+                "subtitle": "default" if k["name"] == self.default and badge != "default" else "",
+                "icon": sink_icon(k["name"]),
+                "badge": badge,
+                "verb": "Move",
+                # the sink it's already on goes last, so Enter always moves
+                "bias": -100 if k["index"] == current else 0,
+                "actions": [{"title": "Move and make default", "id": "default",
+                             "icon": "emblem-default", "subtitle": ""},
+                            {"title": "Hide this sink", "id": "hide", "keep_open": True,
+                             "icon": "view-hidden", "subtitle": ""}],
+            })
+        out.sort(key=lambda i: i["badge"] == "current")
+        return out
+
+    def target_of(self, query):
+        if not query.startswith(SCOPE):
+            return None
+        head = query[len(SCOPE):].split(" ", 1)[0]
+        if head in (ALL, MANAGE):
+            return head
+        return int(head) if head.isdigit() else None
+
+    def show(self, force=False):
+        target = self.target_of(self.query)
+        if isinstance(target, int) and not any(s["index"] == target for s in self.streams):
+            # the stream we were picking a sink for went away
+            self.emit({"message": "That stream has stopped"}, {"set_query": ""})
+            self.query, target = "", None
+        if target == self.view and not force:
+            return
+        self.view = target
+        if target is None:
+            self.emit({"scope": None, "placeholder": "Move which app?"}, {"items": self.app_items()})
+        elif target == MANAGE:
+            self.emit({"scope": {"match": f"{SCOPE}{MANAGE} ", "label": "Sinks"},
+                       "placeholder": "Show or hide…"}, {"items": self.manage_items()})
+        else:
+            label = "All streams" if target == ALL else next(s["app"] for s in self.streams if s["index"] == target)
+            self.emit({"scope": {"match": f"{SCOPE}{target} ", "label": f"{label} →"},
+                       "placeholder": "Move to…"}, {"items": self.sink_items(target)})
+
+    # live updates
+    def follow(self, events):
+        timer = None
+        for line in events:
+            if "sink-input" in line or " sink " in line or "'change' on server" in line:
+                if timer:
+                    timer.cancel()
+                timer = threading.Timer(0.15, self.changed)
+                timer.daemon = True
+                timer.start()
+
+    def changed(self):
+        self.refresh()
+        self.show(force=True)
+
+    def activate(self, item, action):
+        kind, _, rest = item.partition(":")
+        if kind == "v" or action == "hide":
+            toggle_hidden(rest if kind == "v" else rest.split(":", 1)[1])
+            self.changed()
+        elif kind == "m":
+            target, sink = rest.split(":", 1)
+            move_streams(self.moving(ALL if target == ALL else int(target)), sink, action == "default")
+        elif kind == "s":
+            moving = self.moving(ALL if rest == ALL else int(rest))
+            if action and action.startswith("to:"):
+                move_streams(moving, action[3:])
+            elif only := only_choice(moving, self.shown):
+                move_streams(moving, only["name"])
+
+    def run(self):
+        self.emit({"activations": True})
+        self.show(force=True)
+        sub = subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, text=True)
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit())
+        try:
+            threading.Thread(target=self.follow, args=(sub.stdout,), daemon=True).start()
+            self.listen()
+        finally:
+            sub.terminate()     # it wouldn't notice us leaving
+
+    def listen(self):
+        for line in sys.stdin:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if "activate" in msg:
+                a = msg["activate"]
+                if a.get("id"):
+                    self.activate(a["id"], a.get("action"))
+            elif "query" in msg:
+                self.query = msg["query"]
+                self.show()
+
+
+def launch(args):
+    """Open doit with just this mode, or move right away if there's no choice."""
+    windows = list_windows()
+    if windows:
+        os.environ["SINKER_FOCUS"] = windows[0]["id"]
+    target, moving = None, []
+    if "--sinks" in args:
+        target = MANAGE
+    elif "--all" in args:
+        target, moving = ALL, streams()
+    elif "--focused" in args and windows:
+        moving = [s for s in streams() if window_for(s, windows) is windows[0]][:1]
+        target = moving[0]["index"] if moving else None
+    only = only_choice(moving, visible(sinks())) if moving else None
+    if only:
+        move_streams(moving, only["name"])
+        return
+    cmd = ["doit", "-P", shlex.quote(os.path.abspath(__file__)), "-p", "audio", "--no-custom"]
+    if target is not None:
+        cmd += ["-q", f"{SCOPE}{target} "]
+    os.execvp("doit", cmd)
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+    elif "--launch" in args:
+        launch(args)
+    elif not shutil.which("pactl"):
+        print(json.dumps({"title": "pactl is not installed", "subtitle": "It moves the audio: pacman -S libpulse",
+                          "icon": "dialog-warning"}))
+    else:
+        try:
+            Sinker().run()
+        except (BrokenPipeError, KeyboardInterrupt):
+            pass
+
+
+if __name__ == "__main__":
+    main()

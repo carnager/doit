@@ -180,7 +180,7 @@ Static providers can just print items and exit. Live providers set
 does the matching.
 
 Examples in [`providers/`](../providers): `calc` (live), `niri-windows` (live, Alt+Tab), `power`,
-`emoji`, `melody`, `popcorn`, `jot`, `bahn`, `weather` and `mirror`.
+`emoji`, `melody`, `popcorn`, `jot`, `bahn`, `weather`, `mirror` and `sinker`.
 
 ### Plugins: turning modes on
 
@@ -219,6 +219,36 @@ Mirrors a screen onto an external monitor with
 
 Outputs come from niri, sway or Hyprland over their IPC, otherwise from
 `wlr-randr`.
+
+### sinker
+
+Moves an app's audio to another output. Prefix `a `, or `sinker --launch`:
+
+- **The apps with audio** are listed, the focused window's first. **Enter**
+  picks an output for one, **Tab** moves it to one directly. *All streams*
+  moves everything.
+- **On an output,** Enter moves the audio there. **Tab** also makes it the
+  default, or hides it.
+- **Hidden outputs:** *Show or hide sinks*, the last row, picks which ones are
+  offered. When only one other output is left to move to, Enter moves there
+  without asking.
+
+`sinker --launch --focused` goes straight to the outputs for the focused
+window's app, `--all` to those for every app; with one other output to move to,
+both move right away without opening doit, so the key works as a toggle.
+`--sinks` opens the list of outputs to show or hide.
+
+```kdl
+binds {
+    Mod+F11       { spawn "/usr/lib/doit/providers/sinker" "--launch"; }
+    Mod+Shift+F11 { spawn "/usr/lib/doit/providers/sinker" "--launch" "--all"; }
+}
+```
+
+The focused window comes from niri, Umbriel, sway or Hyprland. With other
+compositors everything but `--focused` works the same. It needs `pactl`, with
+PipeWire or PulseAudio. Hidden outputs are kept in
+`~/.local/share/doit/sinker.json`.
 
 ### niri-windows
 
