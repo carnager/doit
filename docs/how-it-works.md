@@ -179,7 +179,7 @@ Static providers can just print items and exit. Live providers set
 `live = true`, which makes doit show their items unfiltered so the provider
 does the matching.
 
-Examples in [`providers/`](../providers): `calc` (live), `niri-windows` (live, Alt+Tab), `power`,
+Examples in [`providers/`](../providers): `calc` (live), `windows` (live, Alt+Tab), `power`,
 `emoji`, `melody`, `popcorn`, `jot`, `bahn`, `weather`, `mirror` and `sinker`.
 
 ### Plugins: turning modes on
@@ -250,7 +250,7 @@ compositors everything but `--focused` works the same. It needs `pactl`, with
 PipeWire or PulseAudio. Hidden outputs are kept in
 `~/.local/share/doit/sinker.json`.
 
-### niri-windows
+### windows
 
 A window switcher for niri and Umbriel. It follows the compositor's IPC event
 stream, so the list updates live while open, and acts over the socket without
@@ -259,7 +259,7 @@ spawning anything.
 - **Order:** windows in most-recently-used order, with app names and icons
   resolved from desktop entries, plus workspace and output, floating and
   urgent.
-- **Alt+Tab:** `niri-windows --switcher`. Hold Alt and tap Tab to cycle;
+- **Alt+Tab:** `windows --switcher`. Hold Alt and tap Tab to cycle;
   release Alt to switch. A quick tap jumps straight back to the previous
   window. Hold without cycling for a moment, then let go: the switcher stays
   open so you can type to filter, and Enter switches. Bind `--switcher prev`
@@ -270,16 +270,16 @@ spawning anything.
 
 ```kdl
 binds {
-    Alt+Tab       { spawn "~/.config/doit/providers/niri-windows" "--switcher"; }
-    Alt+Shift+Tab { spawn "~/.config/doit/providers/niri-windows" "--switcher" "prev"; }
+    Alt+Tab       { spawn "~/.config/doit/providers/windows" "--switcher"; }
+    Alt+Shift+Tab { spawn "~/.config/doit/providers/windows" "--switcher" "prev"; }
 }
 ```
 
 In Umbriel's config:
 
 ```toml
-"Alt+Tab" = "spawn ~/.config/doit/providers/niri-windows --switcher"
-"Alt+Shift+Tab" = "spawn ~/.config/doit/providers/niri-windows --switcher prev"
+"Alt+Tab" = "spawn ~/.config/doit/providers/windows --switcher"
+"Alt+Shift+Tab" = "spawn ~/.config/doit/providers/windows --switcher prev"
 ```
 
 ### emoji

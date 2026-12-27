@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 
-plugin = runpy.run_path(str(Path(__file__).resolve().parents[1] / "providers" / "niri-windows"))
+plugin = runpy.run_path(str(Path(__file__).resolve().parents[1] / "providers" / "windows"))
 Umbriel = plugin["UmbrielSwitcher"]
 scope = Umbriel.follow.__globals__
 

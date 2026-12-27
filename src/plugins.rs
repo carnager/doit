@@ -165,7 +165,7 @@ mod tests {
 
     #[test]
     fn programs() {
-        assert_eq!(program("~/.config/doit/providers/niri-windows --switcher"), "niri-windows");
+        assert_eq!(program("~/.config/doit/providers/windows --switcher"), "windows");
         assert_eq!(program("calc"), "calc");
         assert_eq!(show_prefix("w "), "w␣");
     }

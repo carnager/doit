@@ -49,7 +49,7 @@ live = true
 
 [[provider]]
 name = "windows"
-exec = "niri-windows"
+exec = "windows"
 prefix = "w "
 
 [[provider]]

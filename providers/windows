@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# doit-plugin = { name = "windows", description = "Windows on niri and Umbriel, live", prefix = "w ", icon = "preferences-system-windows" }
+# doit-plugin = { description = "Windows on niri and Umbriel, live", prefix = "w ", icon = "preferences-system-windows" }
 """doit window switcher for niri and Umbriel.
 
 Talks to the compositor's IPC socket directly: the list is live (windows opening,
@@ -18,7 +18,7 @@ As a launcher mode:
 
   [[provider]]
   name = "windows"
-  exec = "~/.config/doit/providers/niri-windows"
+  exec = "~/.config/doit/providers/windows"
   prefix = "w "
 
 As Alt+Tab (hold Alt, tap Tab to cycle, release to switch; a quick tap goes
@@ -26,15 +26,15 @@ back to the previous window; hold a moment without cycling and let go to
 search instead), in niri's config:
 
   binds {
-      Alt+Tab       { spawn "~/.config/doit/providers/niri-windows" "--switcher"; }
-      Alt+Shift+Tab { spawn "~/.config/doit/providers/niri-windows" "--switcher" "prev"; }
-      Mod+W { spawn "~/.config/doit/providers/niri-windows" "--launch"; }
+      Alt+Tab       { spawn "~/.config/doit/providers/windows" "--switcher"; }
+      Alt+Shift+Tab { spawn "~/.config/doit/providers/windows" "--switcher" "prev"; }
+      Mod+W { spawn "~/.config/doit/providers/windows" "--launch"; }
   }
 
 In Umbriel's:
 
-  "Alt+Tab" = "spawn ~/.config/doit/providers/niri-windows --switcher"
-  "Alt+Shift+Tab" = "spawn ~/.config/doit/providers/niri-windows --switcher prev"
+  "Alt+Tab" = "spawn ~/.config/doit/providers/windows --switcher"
+  "Alt+Shift+Tab" = "spawn ~/.config/doit/providers/windows --switcher prev"
 """
 
 import json
