@@ -411,14 +411,14 @@ impl Renderer {
         let masked: String;
         let qvis = if in_actions {
             ""
-        } else if st.password {
+        } else if st.masked() {
             masked = "•".repeat(st.query[pl..].chars().count());
             &masked
         } else {
             &st.query[pl..]
         };
         // Byte offset of the cursor within what is shown.
-        let vis_cursor = if st.password {
+        let vis_cursor = if st.masked() {
             st.query[pl..st.cursor.max(pl)].chars().count() * '•'.len_utf8()
         } else {
             st.cursor.saturating_sub(pl)

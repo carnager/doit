@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+# doit-plugin = { description = "One-time passwords from cotp", prefix = "o ", icon = "dialog-password" }
+"""doit mode for cotp, the one-time password manager.
+
+  Lists the accounts in your vault with their current codes. Enter copies a
+  code, Tab types it into the window you came from (with wtype) or locks the
+  vault. The bar shows how much of the 30 seconds is left.
+
+The first time, type the vault password; it shows as dots. It is then kept in
+the kernel's keyring, in memory only, until the mode hasn't been opened for ten
+minutes.
+
+  --remember MINUTES   how long to keep it; 0 asks every time
+  --type               Enter types the code, Tab copies it
+
+It only reads codes. Accounts are added and edited in cotp itself, and so are
+the counters of HOTP accounts: their code stays the same until cotp moves on.
+
+Needs keyctl (keyutils) to remember the password, and wl-copy to copy.
+
+As a launcher mode:
+
+  [[provider]]
+  name = "cotp"
+  exec = "cotp"        # the provider; doit looks there before $PATH
+  prefix = "o "
+
+or on its own: this script with --launch.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import select
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+PERIOD = 30     # cotp doesn't say what an account's is; nearly all are 30 s
+
+
+class CotpError(Exception):
+    pass
+
+
+class WrongPassword(CotpError):
+    pass
+
+
+# ── the vault ────────────────────────────────────────────────────────────────
+
+def vault():
+    """Where cotp looks for its vault, or None if there isn't one. Without a
+    vault cotp would ask for a new password, so it's never run then."""
+    paths = [os.environ.get("COTP_DB_PATH")]
+    if not paths[0]:
+        data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+        paths = [os.path.join(data, "cotp", "db.cotp"), os.path.expanduser("~/.cotp/db.cotp")]
+    return next((os.path.abspath(p) for p in paths if os.path.isfile(p)), None)
+
+
+def read_codes(password):
+    """Every account with its current code, in cotp's order."""
+    cmd = ["cotp", "--password-stdin"]
+    if os.environ.get("COTP_DB_PATH"):
+        cmd += ["--database-path", vault() or ""]
+    try:
+        # from /, as cotp prefers a db.cotp in the current directory
+        r = subprocess.run(cmd + ["list", "--json"], input=password + "\n", cwd="/",
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise CotpError(str(e)) from None
+    if r.returncode:
+        said = (r.stderr.strip() or r.stdout.strip() or "cotp failed").splitlines()[0]
+        raise (WrongPassword if "Wrong password" in r.stdout else CotpError)(said)
+    try:
+        accounts = json.loads(r.stdout)
+    except ValueError:
+        raise CotpError("cotp answered with something other than codes") from None
+    seen = {}
+    for a in accounts:
+        # Hashed, as doit keeps the ids of what you pick in its history file.
+        name = json.dumps([a["issuer"], a["label"]])
+        seen[name] = seen.get(name, 0) + 1
+        a["id"] = hashlib.sha256(f"{name}{seen[name]}".encode()).hexdigest()[:16]
+    return accounts
+
+
+# ── the password, in the kernel's keyring ────────────────────────────────────
+
+def keyctl(*args, data=None):
+    try:
+        r = subprocess.run(["keyctl", *args], input=data, capture_output=True, text=True)
+    except OSError:
+        return None             # not installed: nothing is remembered
+    return r.stdout if r.returncode == 0 else None
+
+
+def key_name():
+    return f"doit-cotp:{vault()}"
+
+
+def remember(password, seconds):
+    # Reading a key takes a link from the session's keyring to the user's,
+    # which not every session starts out with.
+    keyctl("link", "@u", "@s")
+    key = keyctl("padd", "user", key_name(), "@u", data=password)
+    if key and keyctl("timeout", key.strip(), str(seconds)) is None:
+        forget()
+
+
+def recall():
+    keyctl("link", "@u", "@s")
+    key = keyctl("search", "@u", "user", key_name())
+    return keyctl("pipe", key.strip()) if key else None
+
+
+def forget():
+    key = keyctl("search", "@u", "user", key_name())
+    if key:
+        keyctl("unlink", key.strip(), "@u")
+
+
+# ── copying and typing ───────────────────────────────────────────────────────
+
+def notify(body):
+    try:
+        subprocess.Popen(["notify-send", "-a", "cotp", "-i", "dialog-password", "cotp", body],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def feed(cmd, text):
+    """Start a command with `text` on its stdin, out of sight of ps."""
+    try:
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        p.stdin.write(text.encode())
+        p.stdin.close()
+    except OSError as e:
+        notify(f"{cmd[0]}: {e.strerror}")
+
+
+def copy(code):
+    cmd = ["wl-copy"]
+    try:
+        # keeps it out of clipboard histories, from wl-clipboard 2.3 on
+        if "--sensitive" in subprocess.run(["wl-copy", "--help"], capture_output=True, text=True).stdout:
+            cmd.append("--sensitive")
+    except OSError:
+        pass
+    feed(cmd, code)
+
+
+def type_out(code):
+    # the pause lets doit close and the window get its focus back
+    feed(["wtype", "-s", "150", "-"], code)
+
+
+# ── the mode ─────────────────────────────────────────────────────────────────
+
+def pretty(code):
+    """123456 → 123 456"""
+    if code.isdigit() and len(code) in (6, 8, 9):
+        n = 4 if len(code) == 8 else 3
+        return " ".join(code[i:i + n] for i in range(0, len(code), n))
+    return code
+
+
+def rows(accounts, now, types_first=False, can_type=True):
+    left = 1 - (now % PERIOD) / PERIOD
+    ways = {"copy": ("Copy", "Copy the code", "edit-copy"), "type": ("Type", "Type the code", "input-keyboard")}
+    order = ["type", "copy"] if types_first else ["copy", "type"]
+    if not can_type:
+        order.remove("type")
+    out = []
+    for a in accounts:
+        issuer, label = a["issuer"].strip(), a["label"].strip()
+        out.append({
+            "id": a["id"],
+            "title": issuer or label or "Unnamed account",
+            "subtitle": (label or None) if issuer else None,
+            "icon": issuer.lower().replace(" ", "-") or None,
+            "badge": pretty(a["otp_code"]),
+            "progress": round(left, 3),
+            "verb": ways[order[0]][0],
+            "actions": [{"id": w, "title": ways[w][1], "icon": ways[w][2]} for w in order]
+            + [{"id": "lock", "title": "Lock the vault", "icon": "system-lock-screen", "keep_open": True}],
+        })
+    return out
+
+
+def notice(title, subtitle, icon="dialog-warning", **more):
+    return [{"title": title, "subtitle": subtitle, "icon": icon, "sticky": True, "keep_open": True, **more}]
+
+
+LOCKED = notice("Unlock the vault", "Type its password, then Enter", "dialog-password", id="unlock", verb="Unlock")
+
+
+def missing():
+    """What to show when it can't work at all."""
+    if not shutil.which("cotp"):
+        return notice("cotp is not installed", "It keeps the accounts: pacman -S cotp")
+    if "password" not in os.environ.get("DOIT_FEATURES", ""):
+        return notice("doit is too old for this mode", "It would show your password while you type it")
+    if not vault():
+        return notice("There's no cotp vault yet", "Run cotp in a terminal to make one")
+    return None
+
+
+class Mode:
+    def __init__(self, opts):
+        self.opts = opts
+        self.password = None
+        self.accounts = []
+        self.error = None
+        self.slot = None        # when the codes were read
+        self.opened = False
+        self.shown = None
+
+    def emit(self, obj):
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+    def show(self):
+        if self.password is None:
+            items = LOCKED
+        elif self.error:
+            items = notice("cotp can't show the codes", self.error)
+        elif not self.accounts:
+            items = notice("The vault is empty", "Add an account with cotp in a terminal")
+        else:
+            items = rows(self.accounts, int(time.time()), self.opts.type, bool(shutil.which("wtype")))
+        if items != self.shown:
+            self.shown = items
+            self.emit({"items": items})
+
+    def refresh(self):
+        """Read the codes again if any may have changed: periods are
+        multiples of 10 or 15 seconds."""
+        now = int(time.time())
+        if self.password is None or self.slot == (now // 10, now // 15):
+            return
+        self.slot = (now // 10, now // 15)
+        self.read()
+
+    def read(self):
+        self.error = None
+        try:
+            self.accounts = read_codes(self.password)
+        except WrongPassword:
+            self.lock()         # it was changed since
+        except CotpError as e:
+            self.error = str(e)
+
+    def open(self):
+        self.opened = True
+        self.password = recall() if self.opts.remember > 0 else None
+        self.ask(self.password is None)
+        self.keep()
+
+    def keep(self):
+        if self.password is not None and self.opts.remember > 0:
+            remember(self.password, self.opts.remember * 60)
+
+    def ask(self, on, hint="Vault password"):
+        """Whether what's typed is the password (dots) or a search."""
+        self.emit({"password": on, "placeholder": hint if on else "Search accounts…"})
+
+    def unlock(self, password):
+        if not password:
+            return
+        try:
+            self.accounts = read_codes(password)
+        except WrongPassword:
+            self.ask(True, "Wrong password, try again")
+            self.emit({"set_query": ""})
+            return
+        except CotpError as e:
+            self.error = str(e)
+        self.password = password
+        self.keep()
+        self.ask(False)         # doit drops the typed password with this
+
+    def lock(self):
+        forget()
+        self.password, self.accounts, self.slot, self.error = None, [], None, None
+        self.ask(True)
+        self.emit({"set_query": ""})    # a search isn't the start of a password
+
+    def activate(self, id, action, query):
+        if id == "unlock":
+            self.unlock(query)
+        elif action == "lock":
+            self.lock()
+        elif id and self.password is not None:
+            self.read()         # never a code that has just run out
+            account = next((a for a in self.accounts if a["id"] == id), None)
+            if self.error or not account:
+                notify(self.error or "That account is gone")
+            elif (action or ("type" if self.opts.type else "copy")) == "type" and shutil.which("wtype"):
+                type_out(account["otp_code"])
+            else:
+                copy(account["otp_code"])
+
+    def handle(self, msg):
+        # doit starts every mode along with itself, but only asks the one
+        # that's open. Until then the vault stays untouched.
+        if not self.opened:
+            self.open()
+        if "activate" in msg:
+            a = msg["activate"]
+            self.activate(a.get("id"), a.get("action"), msg.get("query") or "")
+
+    def run(self):
+        self.emit({"activations": True})
+        # before anything is typed; this doesn't open the vault
+        self.ask(self.opts.remember <= 0 or recall() is None)
+        buf = b""
+        while True:
+            wait = 1 - time.time() % 1 if self.password is not None else None
+            if select.select([0], [], [], wait)[0]:
+                chunk = os.read(0, 65536)
+                if not chunk:
+                    return
+                *lines, buf = (buf + chunk).split(b"\n")
+                for line in lines:
+                    try:
+                        self.handle(json.loads(line))
+                    except ValueError:
+                        pass
+            if self.opened:
+                self.refresh()
+                self.show()
+
+
+# ── on its own ───────────────────────────────────────────────────────────────
+
+def launch(opts):
+    cmd = shlex.join([os.path.abspath(__file__), *opts.passed])
+    os.execvp("doit", ["doit", "-P", cmd, "-p", "otp", "--no-custom"])
+
+
+def options(argv):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--remember", type=int, default=10, metavar="MINUTES")
+    p.add_argument("--type", action="store_true")
+    p.add_argument("--launch", action="store_true")
+    opts = p.parse_args(argv)
+    opts.passed = ["--remember", str(opts.remember)] + (["--type"] if opts.type else [])
+    return opts
+
+
+def main():
+    opts = options(sys.argv[1:])
+    if opts.launch:
+        launch(opts)
+    problem = missing()
+    if problem:
+        print(json.dumps({"items": problem}))
+    else:
+        try:
+            Mode(opts).run()
+        except (BrokenPipeError, KeyboardInterrupt):
+            pass
+
+
+if __name__ == "__main__":
+    main()

@@ -340,6 +340,15 @@ impl State {
                     s.message = m
                 }
             }
+            SourceMsg::Password(i, on) => {
+                // Whatever was typed must not turn up as text once it's over.
+                if !on && self.sources[i].password && self.sole_source().is_some_and(|s| std::ptr::eq(s, &self.sources[i])) {
+                    self.query.truncate(self.prefix_len());
+                    self.cursor = self.query.len();
+                    self.edited();
+                }
+                self.sources[i].password = on;
+            }
             SourceMsg::Done(i) => {
                 if let Some(s) = self.sources.get_mut(i) {
                     s.done = true
@@ -383,6 +392,11 @@ impl State {
         let mut it = self.active.iter().enumerate().filter(|(_, a)| **a);
         let (i, _) = it.next()?;
         it.next().is_none().then(|| &self.sources[i])
+    }
+
+    /// The input is a password: for the whole window, or for the active provider.
+    pub fn masked(&self) -> bool {
+        self.password || self.sole_source().is_some_and(|s| s.password)
     }
 
     pub fn placeholder(&self) -> &str {
@@ -636,7 +650,9 @@ impl State {
             // Backspace on the pill: leave the scope, else the provider.
             let rl = self.route_len();
             let from = if pl > rl { rl } else { 0 };
-            self.query.replace_range(from..pl, "");
+            // A password doesn't come along: it would be readable there.
+            let to = if self.masked() { self.query.len() } else { pl };
+            self.query.replace_range(from..to, "");
             self.cursor = from;
             self.edited();
             return;
@@ -824,6 +840,8 @@ impl State {
         let to = prefix + q;
         if to == self.query {
             // the same view again: a refresh, not a step
+        } else if self.masked() {
+            // never go back to a typed password
         } else if let Some(i) = self.trail.iter().position(|c| c.from == to) {
             self.trail.truncate(i);
         } else {
@@ -965,6 +983,33 @@ mod tests {
         assert_eq!(st.cursor, 1);
         st.backspace(false); // on the pill: leave the provider
         assert_eq!(st.query, "1+1");
+    }
+
+    #[test]
+    fn a_providers_password_never_becomes_text() {
+        let mut st = state();
+        st.on_source(SourceMsg::Password(1, true));
+        st.insert("=secret");
+        st.rank_if_needed();
+        assert!(st.masked());
+        // wrong: the provider empties the input, and there's no going back to it
+        st.on_source(SourceMsg::SetQuery(1, "".into()));
+        st.rank_if_needed();
+        assert_eq!(st.query, "=");
+        assert!(!st.go_back());
+        // right: it's dropped before the input is readable again
+        st.insert("secret");
+        st.rank_if_needed();
+        st.on_source(SourceMsg::Password(1, false));
+        assert_eq!((st.query.as_str(), st.cursor, st.masked()), ("=", 1, false));
+        // leaving the mode drops it as well
+        st.on_source(SourceMsg::Password(1, true));
+        st.insert("secret");
+        st.rank_if_needed();
+        st.home();
+        st.backspace(false);
+        st.rank_if_needed();
+        assert_eq!((st.query.as_str(), st.masked()), ("", false));
     }
 
     fn done(st: &mut State) {

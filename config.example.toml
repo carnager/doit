@@ -95,6 +95,11 @@ exec = "sinker"
 prefix = "a "
 
 [[provider]]
+name = "cotp"
+exec = "cotp"               # "cotp --type" to type codes, "--remember 0" to ask every time
+prefix = "o "
+
+[[provider]]
 name = "emoji"
 exec = "emoji"
 prefix = ":"

@@ -8,13 +8,15 @@ url='https://github.com/carnager/doit'
 license=(MIT)
 depends=(gcc-libs glibc libxkbcommon)
 makedepends=(cargo git)
-optdepends=('python: the bundled providers (calc, emoji, windows, melody, popcorn, jot, bahn, weather, mirror, sinker)'
-            'wtype: emoji types into the focused window'
-            'wl-clipboard: copying from calc, emoji, jot, bahn and weather'
+optdepends=('python: the bundled providers (calc, emoji, windows, melody, popcorn, jot, bahn, weather, mirror, sinker, cotp)'
+            'wtype: emoji and cotp type into the focused window'
+            'wl-clipboard: copying from calc, emoji, jot, bahn, weather and cotp'
             'noto-fonts-emoji: color emoji'
             'mpv: popcorn playback'
             'wl-mirror: mirroring a screen with mirror'
             'libpulse: moving audio with sinker'
+            'cotp: one-time passwords with cotp'
+            'keyutils: cotp remembers the vault password'
             'pipewire: sinker matches more apps to their windows')
 provides=(doit)
 conflicts=(doit)

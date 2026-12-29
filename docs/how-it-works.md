@@ -165,6 +165,7 @@ then `$PATH`.
 | `{"scope":{"match":"…","label":"…"}}` | queries starting with `match` are a drilled-in view: the text hides behind a pill labelled `label`, doit matches the rest, backspace on the pill leaves it; `null` ends it |
 | `{"layout":{"columns":N,"aspect":1.5}}` | show my items as a grid: N columns or `"auto"`, icons `aspect` times as tall as wide (posters: 1.5); `{"layout":null}` for a list |
 | `{"live":true}` | I filter my items myself |
+| `{"password":true}` | what's typed for me is a password: shown as dots, and dropped when `false` ends it. `$DOIT_FEATURES` contains `password` if doit can do this |
 | `{"message":"…"}` | a line in the footer while I'm active; `null` clears it |
 | anything else | a plain item with that title |
 
@@ -180,7 +181,8 @@ Static providers can just print items and exit. Live providers set
 does the matching.
 
 Examples in [`providers/`](../providers): `calc` (live), `windows` (live, Alt+Tab), `power`,
-`emoji`, `melody`, `popcorn`, `jot`, `bahn`, `weather`, `mirror` and `sinker`.
+`emoji`, `melody`, `popcorn`, `jot`, `bahn`, `weather`, `mirror`, `sinker`
+and `cotp`.
 
 ### Plugins: turning modes on
 
@@ -249,6 +251,27 @@ The focused window comes from niri, Umbriel, sway or Hyprland. With other
 compositors everything but `--focused` works the same. It needs `pactl`, with
 PipeWire or PulseAudio. Hidden outputs are kept in
 `~/.local/share/doit/sinker.json`.
+
+### cotp
+
+One-time passwords from your [cotp](https://github.com/replydev/cotp) vault.
+Prefix `o `, or `cotp --launch` by its path:
+
+- **Each account** is a row with its current code. **Enter** copies the code,
+  **Tab** types it into the window you came from (with `wtype`). With `--type`
+  in `exec` it's the other way round.
+- **The bar** shows how much of the 30 seconds is left. cotp doesn't tell an
+  account's period, so for one with another period only the code is right.
+- **Unlocking:** the first time, type the vault password (it shows as dots) and
+  press Enter. It's kept in the kernel's keyring, never on disk, until the mode
+  hasn't been opened for ten minutes. `--remember MINUTES` changes that,
+  `--remember 0` asks every time. *Lock the vault* (Tab) forgets it right away.
+
+It only reads codes: add and edit accounts in cotp. An HOTP account's code
+stays the same until you advance its counter there. Remembering the password
+needs `keyctl` from keyutils. A vault elsewhere is found through
+`$COTP_DB_PATH`, which has to be in the compositor's environment when doit is
+launched from it.
 
 ### windows
 

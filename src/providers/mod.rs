@@ -24,6 +24,8 @@ pub enum SourceMsg {
     Grid(usize, Option<(usize, f32)>),
     /// The provider filters its items itself.
     Live(usize, bool),
+    /// What's typed for this provider is a password: show dots.
+    Password(usize, bool),
     /// A line of text in the footer while this provider is active.
     Message(usize, Option<String>),
     /// This source has sent everything it is going to send.
@@ -52,6 +54,7 @@ pub struct Source {
     pub scope: Option<(String, String)>,
     pub grid: Option<(usize, f32)>,
     pub message: Option<String>,
+    pub password: bool,
     pub done: bool,
     /// Turned off while open: never routed to, its items hidden.
     pub off: bool,
@@ -59,7 +62,7 @@ pub struct Source {
 
 impl Source {
     pub fn new(name: impl Into<String>) -> Source {
-        Source { name: name.into(), prefix: None, live: false, icon: None, placeholder: None, prompt: None, query_tx: None, worker: None, activations: false, scope: None, grid: None, message: None, done: false, off: false }
+        Source { name: name.into(), prefix: None, live: false, icon: None, placeholder: None, prompt: None, query_tx: None, worker: None, activations: false, scope: None, grid: None, message: None, password: false, done: false, off: false }
     }
 }
 

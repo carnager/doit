@@ -16,6 +16,8 @@
 //!                                                        grid of N columns, icons h/w = aspect;
 //!                                                        {"layout":null} list
 //!                            {"live":true|false}         whether the provider filters itself
+//!                            {"password":true|false}     the input is a password: shown as dots,
+//!                                                        and dropped when this ends
 //!                            {"message":"…"|null}        a line in the footer
 //!                            {"prompt":"…"} / {"placeholder":"…"}
 //!                            any non-JSON line            plain item
@@ -42,6 +44,8 @@ pub fn spawn(exec: &str, tx: Sender<SourceMsg>, idx: usize) -> Spawned {
         .arg("-c")
         .arg(crate::config::expand_tilde(exec))
         .env("PATH", provider_path())
+        // So a provider can refuse to ask for a password that would be visible.
+        .env("DOIT_FEATURES", "password")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -139,6 +143,9 @@ pub fn spawn(exec: &str, tx: Sender<SourceMsg>, idx: usize) -> Spawned {
                 }
                 if let Some(v) = obj.get("message") {
                     let _ = tx.send(SourceMsg::Message(idx, v.as_str().map(String::from)));
+                }
+                if let Some(v) = obj.get("password").and_then(|v| v.as_bool()) {
+                    let _ = tx.send(SourceMsg::Password(idx, v));
                 }
                 if let Some(v) = obj.get("live").and_then(|v| v.as_bool()) {
                     let _ = tx.send(SourceMsg::Live(idx, v));
