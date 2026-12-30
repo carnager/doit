@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+# doit-plugin = { description = "Performers and scenes from Stash", prefix = "s ", icon = "video-x-generic" }
+"""doit mode for a Stash server.
+
+  stash                 the performers tagged "Has Folder", as a poster grid,
+                        with your favorite scenes as the first tile
+  Enter                 shuffle play the performer, or your favorites
+  Tab                   list the scenes, newest first. Enter plays one and
+                        goes on with those after it; ← goes back.
+
+Stash has no favorites for scenes, so they are the ones tagged "Favorite",
+as in StashTV and StashDroid. Nothing on the server is ever changed.
+
+Config: ~/.config/doit/stash.toml
+
+  server = "http://localhost:9999"
+  api_key = "…"                     # Settings → Security, if Stash has a login
+  performer_tag = "Has Folder"
+  favorite_tag = "Favorite"
+
+As a launcher mode:
+
+  [[provider]]
+  name = "stash"
+  exec = "stash"        # the provider; doit looks there before $PATH
+  prefix = "s "
+
+On its own, in a wide window:         stash --launch
+Without opening doit, for a keybind:  stash --shuffle favorites
+"""
+
+import json
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import tomllib
+import urllib.error
+import urllib.request
+
+HOME = os.path.expanduser("~")
+CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME") or f"{HOME}/.config", "doit", "stash.toml")
+CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or f"{HOME}/.cache", "doit", "stash")
+IMAGES = os.path.join(CACHE, "images")
+SEP = " › "
+FAVORITES = "favorites"         # in place of a performer's id
+FAVORITES_LABEL = "Favorite scenes"
+THUMB = 400                     # cached images fit in a square of this many pixels
+WORKERS = 6
+
+
+class StashError(Exception):
+    pass
+
+
+# ── server ───────────────────────────────────────────────────────────────────
+
+def load_config():
+    cfg = {"server": "http://localhost:9999", "api_key": "",
+           "performer_tag": "Has Folder", "favorite_tag": "Favorite"}
+    try:
+        with open(CONFIG, "rb") as fh:
+            cfg.update({k: v for k, v in tomllib.load(fh).items() if v})
+    except FileNotFoundError:
+        pass
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        raise StashError(f"{CONFIG}: {e}") from None
+    cfg["server"] = cfg["server"].rstrip("/")
+    return cfg
+
+
+Q_TAG = "query($name: String!) {findTags(tag_filter: {name: {value: $name, modifier: EQUALS}}) {tags {id}}}"
+
+Q_PERFORMERS = """query($filter: FindFilterType, $where: PerformerFilterType) {
+  findPerformers(filter: $filter, performer_filter: $where) {
+    performers {id name disambiguation alias_list image_path scene_count}}}"""
+
+Q_SCENES = """query($filter: FindFilterType, $where: SceneFilterType) {
+  findScenes(filter: $filter, scene_filter: $where) {
+    count
+    scenes {id title date files {basename duration} paths {screenshot} studio {name} performers {name}}}}"""
+
+
+class Api:
+    def __init__(self):
+        self.cfg = load_config()
+        self.server = self.cfg["server"]
+
+    def open(self, path, body=None):
+        headers = {"Content-Type": "application/json"}
+        if self.cfg["api_key"]:
+            headers["ApiKey"] = self.cfg["api_key"]
+        req = urllib.request.Request(self.server + path, data=body, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                raise StashError(f"Put a valid api_key in {CONFIG}") from None
+            raise StashError(f"{self.server} answered {e.code} {e.reason}") from None
+        except OSError as e:
+            raise StashError(f"{self.server}: {getattr(e, 'reason', e)}") from None
+
+    def query(self, query, **variables):
+        try:
+            out = json.loads(self.open("/graphql", json.dumps({"query": query, "variables": variables}).encode()))
+        except ValueError:
+            raise StashError(f"{self.server} doesn't answer like Stash") from None
+        if out.get("errors"):
+            raise StashError(out["errors"][0].get("message") or "Stash refused the query")
+        return out["data"]
+
+    def tag(self, name):
+        tags = self.query(Q_TAG, name=name)["findTags"]["tags"]
+        return tags[0]["id"] if tags else None
+
+    def performers(self):
+        tag = self.tag(self.cfg["performer_tag"])
+        if not tag:
+            return []
+        found = self.query(Q_PERFORMERS, filter={"per_page": -1, "sort": "name", "direction": "ASC"},
+                           where={"tags": {"value": [tag], "modifier": "INCLUDES"}})
+        return [p for p in found["findPerformers"]["performers"] if p["scene_count"]]
+
+    def scenes(self, who, limit=-1):
+        """The scenes of a performer (an id) or your favorites, newest first,
+        and how many there are."""
+        if who == FAVORITES:
+            tag = self.tag(self.cfg["favorite_tag"])
+            if not tag:
+                return [], 0
+            # adding the tag updates a scene: the latest favorite comes first
+            sort, where = "updated_at", {"tags": {"value": [tag], "modifier": "INCLUDES"}}
+        else:
+            sort, where = "date", {"performers": {"value": [who], "modifier": "INCLUDES"}}
+        found = self.query(Q_SCENES, filter={"per_page": limit, "sort": sort, "direction": "DESC"},
+                           where=where)["findScenes"]
+        return found["scenes"], found["count"]
+
+
+# ── playback (runs detached, outlives doit) ──────────────────────────────────
+
+def scene_title(s):
+    files = s.get("files") or [{}]
+    return s.get("title") or os.path.splitext(files[0].get("basename") or "")[0] or f"Scene {s['id']}"
+
+
+def playlist(server, scenes):
+    lines = ["#EXTM3U"]
+    for s in scenes:
+        length = int(((s.get("files") or [{}])[0]).get("duration") or -1)
+        lines += [f"#EXTINF:{length},{' '.join(scene_title(s).split())}", f"{server}/scene/{s['id']}/stream"]
+    return "\n".join(lines) + "\n"
+
+
+def play(who, shuffle=False, first=None):
+    api = Api()
+    scenes, _ = api.scenes(who)
+    if not scenes:
+        raise StashError("There are no scenes to play")
+    if shuffle:
+        random.shuffle(scenes)
+    elif first:
+        at = next((i for i, s in enumerate(scenes) if s["id"] == first), None)
+        if at is None:
+            raise StashError("That scene is gone")
+        scenes = scenes[at:]
+    # In files only you can read: arguments, and with them the key, would show in ps.
+    with tempfile.TemporaryDirectory(prefix="doit-stash-", dir=os.environ.get("XDG_RUNTIME_DIR")) as tmp:
+        with open(os.path.join(tmp, "scenes.m3u"), "w") as fh:
+            fh.write(playlist(api.server, scenes))
+        with open(os.path.join(tmp, "mpv.conf"), "w") as fh:
+            if api.cfg["api_key"]:
+                fh.write(f'http-header-fields-append="ApiKey: {api.cfg["api_key"]}"\n')
+        try:
+            subprocess.run(["mpv", f"--include={tmp}/mpv.conf", f"--playlist={tmp}/scenes.m3u"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        except OSError as e:
+            raise StashError(f"mpv: {e.strerror}") from None
+
+
+def detach(*args):
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), *args], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def notify(body):
+    try:
+        subprocess.run(["notify-send", "-a", "Stash", "-i", "dialog-error", "Stash", body], check=False)
+    except OSError:
+        pass
+
+
+# ── images ───────────────────────────────────────────────────────────────────
+
+def image_file(kind, item_id, url):
+    """Where an image is cached. The URL has the time it was changed in it, so
+    a new image is a new file."""
+    stamp = "".join(c for c in url.partition("?")[2] if c.isalnum())[-24:]
+    return os.path.join(IMAGES, f"{kind}-{item_id}-{stamp or 0}.jpg")
+
+
+def fetch_image(api, path, dest):
+    part = f"{dest}.part"
+    try:
+        with open(part, "wb") as fh:
+            fh.write(api.open(path))
+        if shutil.which("vipsthumbnail"):   # also turns webp into something doit reads
+            small = f"{dest}.small.jpg"
+            r = subprocess.run(["vipsthumbnail", part, "--size", f"{THUMB}x{THUMB}>", "-o", small + "[Q=82,strip]"],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=30, check=False)
+            if r.returncode == 0:
+                os.replace(small, part)
+        os.replace(part, dest)
+        return True
+    except (StashError, OSError, subprocess.TimeoutExpired):
+        return False            # a missing image just shows a letter
+
+
+class Images:
+    """Downloads what the view on screen is missing, in its order."""
+
+    def __init__(self, api, on_ready):
+        self.api, self.on_ready = api, on_ready
+        self.cond = threading.Condition()
+        self.queue = []         # (url path, file), of the current view
+        self.tried = set()
+        self.timer = None
+        os.makedirs(IMAGES, mode=0o700, exist_ok=True)
+        for _ in range(WORKERS):
+            threading.Thread(target=self.work, daemon=True).start()
+
+    def want(self, images):
+        with self.cond:
+            self.queue = [i for i in images if i[1] not in self.tried]
+            self.cond.notify_all()
+
+    def work(self):
+        while True:
+            with self.cond:
+                while not self.queue:
+                    self.cond.wait()
+                path, dest = self.queue.pop(0)
+                if dest in self.tried:
+                    continue
+                self.tried.add(dest)
+            if fetch_image(self.api, path, dest):
+                with self.cond:
+                    if not self.timer:      # several at a time, not a redraw for each
+                        self.timer = threading.Timer(0.5, self.ready)
+                        self.timer.daemon = True
+                        self.timer.start()
+
+    def ready(self):
+        with self.cond:
+            self.timer = None
+        self.on_ready()
+
+
+# ── the mode ─────────────────────────────────────────────────────────────────
+
+def length(seconds):
+    m = round((seconds or 0) / 60)
+    return f"{m // 60}h {m % 60:02}m" if m >= 60 else f"{m} min"
+
+
+def notice(title, subtitle=None, icon="dialog-error"):
+    return [{"title": title, "subtitle": subtitle, "icon": icon, "sticky": True, "keep_open": True}]
+
+
+def labels(performers):
+    """What each performer's scenes are opened as: names, told apart where
+    two have the same."""
+    out = {}
+    for p in performers:
+        name = p["name"]
+        if name in out or name == FAVORITES_LABEL:
+            name = f"{name} ({p.get('disambiguation') or p['id']})"
+        out[name if name not in out else f"{name} {p['id']}"] = p
+    return out
+
+
+class Mode:
+    def __init__(self):
+        self.api = Api()
+        self.lock = threading.RLock()   # views are drawn from several threads
+        self.images = Images(self.api, self.draw)
+        self.home = self.load()         # {"performers": […], "favorites": count}
+        self.scenes = {}                # who -> scenes, or the error; None while loading
+        self.error = None
+        self.query = None               # None until the mode is opened
+        self.shown = None
+
+    # data
+    def load(self):
+        try:
+            with open(os.path.join(CACHE, "home.json")) as fh:
+                home = json.load(fh)
+            # another server's ids would play something else
+            return home if home.get("server") == self.api.server else None
+        except (OSError, ValueError):
+            return None
+
+    def refresh(self):
+        try:
+            home = {"server": self.api.server, "performers": self.api.performers(),
+                    "favorites": self.api.scenes(FAVORITES, limit=1)[1]}
+        except StashError as e:
+            with self.lock:
+                self.error = str(e)
+                self.draw()
+            return
+        with self.lock:
+            self.home, self.error = home, None
+            self.draw()
+        try:
+            tmp = os.path.join(CACHE, "home.json.tmp")
+            with open(tmp, "w") as fh:
+                json.dump(home, fh)
+            os.replace(tmp, os.path.join(CACHE, "home.json"))
+        except OSError:
+            pass
+
+    def fetch_scenes(self, who):
+        try:
+            found = self.api.scenes(who)[0]
+        except StashError as e:
+            found = e
+        with self.lock:
+            self.scenes[who] = found
+            self.draw()
+
+    # views
+    def view(self):
+        """Whose scenes the query is in, and their label; None for home."""
+        q = self.query or ""
+        if q.startswith(FAVORITES_LABEL + SEP):
+            return FAVORITES, FAVORITES_LABEL
+        for label, p in labels((self.home or {}).get("performers", [])).items():
+            if q.startswith(label + SEP):
+                return p["id"], label
+        return None, None
+
+    def image(self, kind, item_id, url, missing):
+        """The cached file, or None and it's put on the list to download."""
+        # Stash's stand-in for a performer without a picture says so in its URL
+        at = (url or "").find(f"/{kind}/")
+        if at < 0 or "default=true" in url:
+            return None
+        dest = image_file(kind, item_id, url)
+        if os.path.exists(dest):
+            return dest
+        missing.append((url[at:], dest))    # on the server from the config, whatever it calls itself
+        return None
+
+    def home_items(self, missing):
+        def tile(who, label, **more):
+            return {"id": who, "title": label, "verb": "Shuffle play", **more,
+                    "actions": [{"title": "Scenes", "icon": "view-list", "set_query": label + SEP, "direct": True}]}
+
+        if not self.home:
+            return notice("Can't show your performers", self.error) if self.error else \
+                notice("Loading your performers…", icon="view-refresh")
+        items = []
+        if self.home["favorites"]:
+            items.append(tile(FAVORITES, FAVORITES_LABEL, icon="starred"))
+        for label, p in labels(self.home["performers"]).items():
+            items.append(tile(p["id"], label, keywords=p.get("alias_list") or [],
+                              icon=self.image("performer", p["id"], p.get("image_path"), missing)
+                              or ""))     # no such icon: doit draws the initial
+        if not self.home["performers"]:
+            items += notice("No performers to show", f"None is tagged “{self.api.cfg['performer_tag']}”", "dialog-information")
+        return items
+
+    def scene_items(self, who, missing):
+        found = self.scenes.get(who)
+        if found is None:
+            if who not in self.scenes:
+                self.scenes[who] = None
+                threading.Thread(target=self.fetch_scenes, args=(who,), daemon=True).start()
+            return notice("Loading the scenes…", icon="view-refresh")
+        if isinstance(found, StashError):
+            del self.scenes[who]        # try again the next time
+            return notice("Can't show the scenes", str(found))
+        items = []
+        for s in found:
+            names = [p["name"] for p in s.get("performers") or []]
+            about = [", ".join(names) if who == FAVORITES or len(names) > 1 else "",
+                     (s.get("studio") or {}).get("name"), s.get("date"),
+                     length(s["files"][0].get("duration")) if s.get("files") else ""]
+            items.append({"id": f"scene:{s['id']}", "title": scene_title(s), "verb": "Play",
+                          "subtitle": " · ".join(a for a in about if a), "keywords": names,
+                          "icon": self.image("scene", s["id"], (s.get("paths") or {}).get("screenshot"), missing)
+                          or "video-x-generic"})
+        return items or notice("There are no scenes here", icon="dialog-information")
+
+    def draw(self):
+        """Show the view the query is in, if that changes anything: doit
+        searches within a view by itself."""
+        with self.lock:
+            if self.query is None:
+                return
+            who, label = self.view()
+            missing = []
+            if who:
+                items = self.scene_items(who, missing)
+                head = [{"layout": None}, {"scope": {"match": label + SEP, "label": label}},
+                        {"placeholder": "Search scenes…"}]
+            else:
+                items = self.home_items(missing)
+                grid = {"columns": "auto", "aspect": 1.5} if self.home and self.home["performers"] else None
+                head = [{"layout": grid}, {"scope": None}, {"placeholder": "Search performers…"}]
+            head.append({"message": self.error if self.home else None})
+            self.images.want(missing)
+            if (head, items) != self.shown:
+                self.shown = (head, items)
+                self.emit(*head, {"items": items})
+
+    @staticmethod
+    def emit(*objs):
+        sys.stdout.write("".join(json.dumps(o, ensure_ascii=False) + "\n" for o in objs))
+        sys.stdout.flush()
+
+    def activate(self, item_id):
+        if not item_id:
+            return
+        kind, _, scene = item_id.partition(":")
+        if kind == "scene":
+            detach("--play", self.view()[0], scene)
+        else:
+            detach("--shuffle", item_id)
+
+    def run(self):
+        self.emit({"activations": True, "prompt": "stash"})
+        for line in sys.stdin:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            with self.lock:
+                # doit starts every mode along with itself, but only asks the
+                # one that's open. Until then the server is left alone.
+                opened, self.query = self.query is None, msg.get("query") or ""
+                if opened:
+                    threading.Thread(target=self.refresh, daemon=True).start()
+                if "activate" in msg:
+                    self.activate(msg["activate"].get("id"))
+                else:
+                    self.draw()
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+    elif args[:1] == ["--launch"]:
+        me = os.path.abspath(__file__)
+        os.execvp("doit", ["doit", "-P", json.dumps(me), "-p", "stash", "-w", "1180", "-l", "11", "--no-custom", *args[1:]])
+    elif args[:1] in (["--play"], ["--shuffle"]) and len(args) > 1:
+        try:
+            play(args[1], shuffle=args[0] == "--shuffle", first=args[2] if len(args) > 2 else None)
+        except StashError as e:
+            notify(str(e))
+            sys.exit(str(e))
+    elif args:
+        sys.exit(f"unknown arguments, see {os.path.basename(__file__)} --help")
+    else:
+        try:
+            Mode().run()
+        except StashError as e:
+            print(json.dumps({"items": notice("Can't read the Stash config", str(e))}))
+        except (BrokenPipeError, KeyboardInterrupt):
+            pass
+
+
+if __name__ == "__main__":
+    main()

@@ -103,7 +103,7 @@ dismisses it. dmenu calls from scripts are exempt.
 |---|---|
 | <kbd>↵</kbd> | open / select |
 | <kbd>Ctrl</kbd>+<kbd>↵</kbd> | return the typed text as-is |
-| <kbd>Tab</kbd>, <kbd>→</kbd> at end of input | actions (Tab moves down if there are none) |
+| <kbd>Tab</kbd>, <kbd>→</kbd> at end of input | actions (Tab moves down if there are none; for some items it runs one right away, the footer says which) |
 | <kbd>←</kbd> | back: out of the actions, or up a drill-down (an artist, a show) when nothing was typed since or the cursor is at the start; in a grid, from the first column |
 | <kbd>↑</kbd> <kbd>↓</kbd>, <kbd>Ctrl</kbd>+<kbd>N</kbd>/<kbd>P</kbd>/<kbd>J</kbd>/<kbd>K</kbd> | move |
 | <kbd>PgUp</kbd> <kbd>PgDn</kbd>, <kbd>Ctrl</kbd>+<kbd>Home</kbd>/<kbd>End</kbd> | jump |
@@ -128,7 +128,7 @@ Every field except `title` is optional.
 | `keywords` | [string] | hidden match terms |
 | `exec` | string | shell command run on activation; without it the item is printed |
 | `terminal` | bool | run `exec` in your terminal |
-| `actions` | [{title, exec?, subtitle?, icon?, id?}] | secondary actions (Tab); `subtitle` defaults to the command, `""` hides it |
+| `actions` | [{title, exec?, subtitle?, icon?, id?, direct?}] | secondary actions (Tab); `subtitle` defaults to the command, `""` hides it; Tab runs a `direct` one right away, right-click still lists them all |
 | `badge` | string | small label on the right |
 | `id` | string | stable identity for frecency and `-f id` |
 | `sticky` | bool | never filtered out |
@@ -181,7 +181,7 @@ Static providers can just print items and exit. Live providers set
 does the matching.
 
 Examples in [`providers/`](../providers): `calc` (live), `windows` (live, Alt+Tab), `power`,
-`emoji`, `melody`, `popcorn`, `jot`, `bahn`, `weather`, `mirror`, `sinker`
+`emoji`, `melody`, `popcorn`, `stash`, `jot`, `bahn`, `weather`, `mirror`, `sinker`
 and `cotp`.
 
 ### Plugins: turning modes on
@@ -357,6 +357,38 @@ server, as a poster grid. Prefix `v `, or `popcorn --launch` for a wide window.
 Credentials live in `~/.config/doit/popcorn.toml` (`server`, `username`,
 `password`; keep it `chmod 600`). The library is cached, so the grid shows up
 instantly and refreshes in the background.
+
+### stash
+
+Performers and scenes from a [Stash](https://github.com/stashapp/stash) server.
+Prefix `s `, or `stash --launch` for a wide window.
+
+- **The grid** has the performers tagged `Has Folder`, with *Favorite scenes*
+  as its first tile. Typing searches names and aliases.
+- **Enter** shuffle plays all scenes of a performer, or all your favorites, in
+  mpv.
+- **Tab** lists the scenes instead, newest first. Enter plays one and goes on
+  with those after it, <kbd>←</kbd> goes back.
+
+`stash --shuffle favorites` does that without opening doit, for a keybind:
+
+```kdl
+binds {
+    Mod+F12 { spawn "/usr/lib/doit/providers/stash" "--shuffle" "favorites"; }
+}
+```
+
+Stash has no favorites for scenes, so they are the ones tagged `Favorite`. The
+mode only reads: it changes nothing in Stash, and plays aren't counted there.
+
+The server goes into `~/.config/doit/stash.toml` (keep it `chmod 600`):
+
+```toml
+server = "http://localhost:9999"
+api_key = "…"                   # Settings → Security, if Stash has a login
+performer_tag = "Has Folder"    # these two are the defaults
+favorite_tag = "Favorite"
+```
 
 ### melody
 

@@ -19,6 +19,9 @@ pub struct Action {
     /// Stay open after running this action.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub keep_open: bool,
+    /// Tab runs this right away instead of listing the actions.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub direct: bool,
     /// Choosing this action replaces the query instead (drill down).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub set_query: Option<String>,

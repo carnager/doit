@@ -744,6 +744,26 @@ impl State {
         self.hits.get(self.selected).is_some_and(|h| !self.items[h.idx].actions.is_empty())
     }
 
+    /// The selected item's action that Tab runs without listing them.
+    pub fn direct_action(&self) -> Option<(usize, usize)> {
+        let idx = self.hits.get(self.selected)?.idx;
+        Some((idx, self.items[idx].actions.iter().position(|a| a.direct)?))
+    }
+
+    /// Tab: the item's direct action, else the list of actions, else move down.
+    pub fn tab(&mut self) {
+        self.rank_if_needed();
+        if self.view == View::List
+            && let Some((idx, action)) = self.direct_action()
+        {
+            self.run(idx, Some(action));
+        } else if self.view != View::List || self.has_actions() {
+            self.toggle_actions();
+        } else {
+            self.move_sel(1, true);
+        }
+    }
+
     pub fn toggle_actions(&mut self) {
         match self.view {
             View::List => {
@@ -785,10 +805,13 @@ impl State {
                 }
             },
         };
-        if self.intercept(idx, action) {
-            return;
+        self.run(idx, action);
+    }
+
+    fn run(&mut self, idx: usize, action: Option<usize>) {
+        if !self.intercept(idx, action) {
+            self.outcome = Some(Outcome::Item { idx, action });
         }
-        self.outcome = Some(Outcome::Item { idx, action });
     }
 
     /// Activations doit handles without exiting: drill-down, keep-open items,
@@ -1033,6 +1056,34 @@ mod tests {
         st.on_source(SourceMsg::Replace(0, vec![]));
         st.rank_if_needed();
         assert!(matches!(st.view, View::List));
+    }
+
+    #[test]
+    fn tab_runs_a_direct_action() {
+        let mut st = state();
+        let action = |title: &str, direct| Action { title: title.into(), set_query: Some(title.into()), direct, ..Default::default() };
+        let item = |title: &str, actions| Item { actions, ..Item::plain(title) };
+        st.on_source(SourceMsg::Replace(0, vec![
+            item("Artist", vec![action("Other", false), action("Songs", true)]),
+            item("Listed", vec![action("Other", false)]),
+            Item::plain("Bare"),
+        ]));
+        st.rank_if_needed();
+        st.toggle_actions(); // the list is still there, and Tab closes it
+        assert!(matches!(st.view, View::Actions { .. }));
+        st.tab();
+        assert_eq!((st.view == View::List, st.query.as_str()), (true, ""));
+        st.tab();
+        assert_eq!(st.query, "Songs");
+        st.go_back();
+        st.rank_if_needed();
+        st.move_sel(1, false);
+        st.tab();
+        assert!(matches!(st.view, View::Actions { item: 1, .. }));
+        st.tab();
+        st.move_sel(1, false);
+        st.tab(); // nothing to do here: on to the next, the first again
+        assert_eq!((st.view == View::List, st.selected), (true, 0));
     }
 
     #[test]

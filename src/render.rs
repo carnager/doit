@@ -618,7 +618,8 @@ impl Renderer {
             let enter = if in_actions { "Run" } else { enter_label.as_deref().unwrap_or("Select") };
             let mut hints: Vec<(&str, &str)> = vec![("↵", enter)];
             if has_actions {
-                hints.push(("⇥", if in_actions { "Back" } else { "Actions" }));
+                let direct = st.direct_action().map(|(i, a)| st.items[i].actions[a].title.as_str());
+                hints.push(("⇥", if in_actions { "Back" } else { direct.unwrap_or("Actions") }));
             }
             if st.password {
                 hints = vec![("↵", "Submit")];

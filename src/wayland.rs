@@ -360,13 +360,7 @@ impl App {
             Keysym::Up | Keysym::KP_Up => st.move_sel(-1, true),
             Keysym::Down | Keysym::KP_Down => st.move_sel(1, true),
             Keysym::ISO_Left_Tab => st.move_sel(-1, true),
-            Keysym::Tab => {
-                if st.has_actions() || st.view != crate::state::View::List {
-                    st.toggle_actions()
-                } else {
-                    st.move_sel(1, true)
-                }
-            }
+            Keysym::Tab => st.tab(),
             Keysym::Page_Up => st.move_sel(-(st.page() as i32), false),
             Keysym::Page_Down => st.move_sel(st.page() as i32, false),
             Keysym::Left | Keysym::KP_Left => st.left(m.ctrl),

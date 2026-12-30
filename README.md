@@ -41,6 +41,7 @@ it on, Tab on one that's on turns it off. No config file to edit;
 | `w ` | windows | live window list for niri, Umbriel, sway and Hyprland, also as Alt+Tab |
 | `m ` | melody | search [Melody](https://github.com/carnager/melody), browse albums and playlists, control playback and edit the queue |
 | `v ` | popcorn | a poster grid for [Popcorn](https://github.com/carnager/cinnamon) |
+| `s ` | stash | performers from [Stash](https://github.com/stashapp/stash); shuffle play one, or your favorite scenes |
 | `j ` | jot | capture and tick off [Jot](https://github.com/carnager/jot) notes |
 | `b ` | bahn | train connections and departures from [Transitous](https://transitous.org) |
 | `wx ` | weather | now, hourly and ten days from [Open-Meteo](https://open-meteo.com) |
