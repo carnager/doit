@@ -1,4 +1,4 @@
-"""Run with python3 -m unittest discover -s tests. Needs no Stash server or mpv."""
+"""Run with python3 -m unittest discover -s tests. Needs no server or mpv."""
 
 import json
 import runpy
@@ -10,6 +10,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qsl, urlsplit
 
 
 plugin = runpy.run_path(str(Path(__file__).resolve().parents[1] / "providers" / "stash"))
@@ -60,9 +61,11 @@ class Server(BaseHTTPRequestHandler):
 
 
 class StashTest(unittest.TestCase):
+    handler = Server
+
     @classmethod
     def setUpClass(cls):
-        cls.http = ThreadingHTTPServer(("127.0.0.1", 0), Server)
+        cls.http = ThreadingHTTPServer(("127.0.0.1", 0), cls.handler)
         threading.Thread(target=cls.http.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
     @classmethod
@@ -183,6 +186,83 @@ class StashTest(unittest.TestCase):
         with patch("sys.stdin", []):
             plugin["Mode"]().run()
         self.assertEqual((Server.asked, self.sent), ([], [{"activations": True, "prompt": "stash"}]))
+
+
+class WaterfallServer(BaseHTTPRequestHandler):
+    asked = []
+    scenes = [{"id": n, "title": f"Clip {n}", "duration": 90, "previewAt": 5, "performers": [{"id": 1, "name": "Ada"}]}
+              for n in range(1, 451)]
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        q = dict(parse_qsl(url.query))
+        self.asked.append((url.path, q, self.headers.get("ApiKey")))
+        if url.path == "/api/performers":
+            data = {"items": [{"id": 1, "name": "Ada", "scenes": 450, "image": 170, "folder": True},
+                              {"id": 2, "name": "Guest", "scenes": 1, "image": 0, "folder": False}], "nobody": 0}
+        else:
+            at = int(q["offset"])
+            data = {"total": len(self.scenes), "items": self.scenes[at:at + min(200, int(q["limit"]))]}
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(data).encode())
+
+
+class WaterfallTest(StashTest):
+    """The same mode with the other server."""
+
+    handler = WaterfallServer
+
+    def config(self, key, more=""):
+        WaterfallServer.asked = []
+        port = self.http.server_address[1]
+        (self.dir / "stash.toml").write_text(
+            f'type = "waterfall"\nserver = "http://127.0.0.1:{port}"\napi_key = "{key}"\n{more}')
+
+    def test_home_is_favorites_then_performers_with_scenes(self):
+        m, missing = self.mode(), []
+        self.assertEqual([i["title"] for i in self.items()], ["Favorite scenes", "Ada"])
+        m.home_items(missing)
+        self.assertEqual([p for p, _ in missing], ["/api/performers/1/image?v=170"])
+        self.assertTrue(all(key is None for _, _, key in WaterfallServer.asked), "Stash's key stays here")
+
+    def test_enter_shuffles_and_a_scene_plays_from_there(self):
+        m = self.mode()
+        items = self.open_scenes(m, "1", "Ada › ")
+        self.assertEqual([i["title"] for i in items], [f"Clip {n}" for n in range(1, 451)], "all pages")
+        self.assertEqual(WaterfallServer.asked[-1][1],
+                         {"performer": "1", "sort": "new", "offset": "400", "limit": "200"})
+        self.assertEqual(items[0]["subtitle"], "2 min")
+        m.activate(items[1]["id"])
+        self.assertEqual(self.detached, [("--play", "1", "2")])
+
+    def test_playlist(self):
+        ids, seen = self.play("1", first="449")
+        self.assertEqual(ids, ["449", "450"])
+        self.assertIn(f"http://127.0.0.1:{self.http.server_address[1]}/api/scenes/449/file\n", seen["scenes.m3u"])
+        self.assertEqual(seen["mpv.conf"], "")
+        self.play("favorites", shuffle=True)
+        self.assertEqual(WaterfallServer.asked[-1][1]["fav"], "1")
+
+    def test_problems_are_shown(self):
+        (self.dir / "stash.toml").write_text('type = "other"')
+        with self.assertRaises(plugin["StashError"]):
+            plugin["connect"]()
+
+    def test_the_server_is_left_alone_until_the_mode_is_opened(self):
+        super().test_the_server_is_left_alone_until_the_mode_is_opened()
+        self.assertEqual(WaterfallServer.asked, [])
+
+    def test_the_cache_is_for_one_server(self):
+        self.mode()
+        self.assertEqual(len(plugin["Mode"]().home["performers"]), 1)
+
+    # Stash only
+    test_the_key_is_only_in_a_private_file = None
+    test_images_come_from_the_configured_server = None
 
 
 if __name__ == "__main__":

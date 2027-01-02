@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-# doit-plugin = { description = "Performers and scenes from Stash", prefix = "s ", icon = "video-x-generic" }
-"""doit mode for a Stash server.
+# doit-plugin = { description = "Performers and scenes from Stash or Waterfall", prefix = "s ", icon = "video-x-generic" }
+"""doit mode for a Stash or Waterfall server.
 
-  stash                 the performers tagged "Has Folder", as a poster grid,
-                        with your favorite scenes as the first tile
+  stash                 the performers with a folder, as a poster grid, with
+                        your favorite scenes as the first tile
   Enter                 shuffle play the performer, or your favorites
   Tab                   list the scenes, newest first. Enter plays one and
                         goes on with those after it; ← goes back.
 
 Stash has no favorites for scenes, so they are the ones tagged "Favorite",
-as in StashTV and StashDroid. Nothing on the server is ever changed.
+and the performers are those tagged "Has Folder". Waterfall knows both by
+itself. Nothing on the server is ever changed.
 
-Config: ~/.config/doit/stash.toml
+Config: ~/.config/doit/stash.toml, for Waterfall
+
+  type = "waterfall"
+  server = "http://localhost:8110"
+
+and for Stash
 
   server = "http://localhost:9999"
   api_key = "…"                     # Settings → Security, if Stash has a login
@@ -39,6 +45,7 @@ import tempfile
 import threading
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HOME = os.path.expanduser("~")
@@ -59,7 +66,7 @@ class StashError(Exception):
 # ── server ───────────────────────────────────────────────────────────────────
 
 def load_config():
-    cfg = {"server": "http://localhost:9999", "api_key": "",
+    cfg = {"type": "stash", "server": "", "api_key": "",
            "performer_tag": "Has Folder", "favorite_tag": "Favorite"}
     try:
         with open(CONFIG, "rb") as fh:
@@ -68,8 +75,15 @@ def load_config():
         pass
     except (OSError, tomllib.TOMLDecodeError) as e:
         raise StashError(f"{CONFIG}: {e}") from None
-    cfg["server"] = cfg["server"].rstrip("/")
+    if cfg["type"] not in SERVERS:
+        raise StashError(f"{CONFIG}: type is {' or '.join(SERVERS)}")
+    cfg["server"] = (cfg["server"] or SERVERS[cfg["type"]].default).rstrip("/")
     return cfg
+
+
+def connect():
+    cfg = load_config()
+    return SERVERS[cfg["type"]](cfg)
 
 
 Q_TAG = "query($name: String!) {findTags(tag_filter: {name: {value: $name, modifier: EQUALS}}) {tags {id}}}"
@@ -84,15 +98,19 @@ Q_SCENES = """query($filter: FindFilterType, $where: SceneFilterType) {
     scenes {id title date files {basename duration} paths {screenshot} studio {name} performers {name}}}}"""
 
 
-class Api:
-    def __init__(self):
-        self.cfg = load_config()
-        self.server = self.cfg["server"]
+class Server:
+    """What both servers have in common. Their performers have an id, a name, a
+    scene_count and an image, their scenes look like Stash's and have one too.
+    An image is a path on the server, or None."""
+
+    def __init__(self, cfg):
+        self.cfg, self.server = cfg, cfg["server"]
+
+    def headers(self):
+        return {}
 
     def open(self, path, body=None):
-        headers = {"Content-Type": "application/json"}
-        if self.cfg["api_key"]:
-            headers["ApiKey"] = self.cfg["api_key"]
+        headers = {"Content-Type": "application/json", **self.headers()}
         req = urllib.request.Request(self.server + path, data=body, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
@@ -104,11 +122,31 @@ class Api:
         except OSError as e:
             raise StashError(f"{self.server}: {getattr(e, 'reason', e)}") from None
 
-    def query(self, query, **variables):
+    def json(self, path, body=None):
         try:
-            out = json.loads(self.open("/graphql", json.dumps({"query": query, "variables": variables}).encode()))
+            return json.loads(self.open(path, body))
         except ValueError:
-            raise StashError(f"{self.server} doesn't answer like Stash") from None
+            raise StashError(f"{self.server} doesn't answer like {self.name}") from None
+
+
+class Stash(Server):
+    name, default = "Stash", "http://localhost:9999"
+
+    def headers(self):
+        return {"ApiKey": self.cfg["api_key"]} if self.cfg["api_key"] else {}
+
+    def stream(self, scene):
+        return f"{self.server}/scene/{scene}/stream"
+
+    @staticmethod
+    def image(kind, url):
+        # Stash's stand-in for a performer without a picture says so in its URL.
+        # The path is from the server in the config, whatever it calls itself.
+        at = (url or "").find(f"/{kind}/")
+        return None if at < 0 or "default=true" in url else url[at:]
+
+    def query(self, query, **variables):
+        out = self.json("/graphql", json.dumps({"query": query, "variables": variables}).encode())
         if out.get("errors"):
             raise StashError(out["errors"][0].get("message") or "Stash refused the query")
         return out["data"]
@@ -123,7 +161,11 @@ class Api:
             return []
         found = self.query(Q_PERFORMERS, filter={"per_page": -1, "sort": "name", "direction": "ASC"},
                            where={"tags": {"value": [tag], "modifier": "INCLUDES"}})
-        return [p for p in found["findPerformers"]["performers"] if p["scene_count"]]
+        return [{**p, "image": self.image("performer", p["image_path"])}
+                for p in found["findPerformers"]["performers"] if p["scene_count"]]
+
+    def nobody(self):
+        return f"None is tagged “{self.cfg['performer_tag']}”"
 
     def scenes(self, who, limit=-1):
         """The scenes of a performer (an id) or your favorites, newest first,
@@ -138,7 +180,42 @@ class Api:
             sort, where = "date", {"performers": {"value": [who], "modifier": "INCLUDES"}}
         found = self.query(Q_SCENES, filter={"per_page": limit, "sort": sort, "direction": "DESC"},
                            where=where)["findScenes"]
-        return found["scenes"], found["count"]
+        return [{**s, "image": self.image("scene", (s.get("paths") or {}).get("screenshot"))}
+                for s in found["scenes"]], found["count"]
+
+
+class Waterfall(Server):
+    name, default = "Waterfall", "http://localhost:8110"
+    page = 200                  # it sends no more at once
+
+    def stream(self, scene):
+        return f"{self.server}/api/scenes/{scene}/file"
+
+    def performers(self):
+        return [{"id": str(p["id"]), "name": p["name"], "scene_count": p["scenes"],
+                 "image": f"/api/performers/{p['id']}/image?v={p['image']}"}
+                for p in self.json("/api/performers")["items"] if p["folder"]]
+
+    def nobody(self):
+        return "None has a folder"
+
+    def scenes(self, who, limit=-1):
+        where = {"fav": 1} if who == FAVORITES else {"performer": who}
+        scenes, total = [], None
+        while total is None or len(scenes) < (total if limit < 0 else min(limit, total)):
+            size = self.page if limit < 0 else min(self.page, limit - len(scenes))
+            found = self.json("/api/scenes?" + urllib.parse.urlencode(
+                {**where, "sort": "new", "offset": len(scenes), "limit": size}))
+            total = found["total"]
+            if not found["items"]:
+                break           # some went away meanwhile
+            scenes += [{"id": str(s["id"]), "title": s["title"], "files": [{"duration": s["duration"]}],
+                        "performers": s["performers"],
+                        "image": f"/api/scenes/{s['id']}/preview?v={s['previewAt']}"} for s in found["items"]]
+        return scenes, total
+
+
+SERVERS = {"stash": Stash, "waterfall": Waterfall}
 
 
 # ── playback (runs detached, outlives doit) ──────────────────────────────────
@@ -148,16 +225,16 @@ def scene_title(s):
     return s.get("title") or os.path.splitext(files[0].get("basename") or "")[0] or f"Scene {s['id']}"
 
 
-def playlist(server, scenes):
+def playlist(api, scenes):
     lines = ["#EXTM3U"]
     for s in scenes:
         length = int(((s.get("files") or [{}])[0]).get("duration") or -1)
-        lines += [f"#EXTINF:{length},{' '.join(scene_title(s).split())}", f"{server}/scene/{s['id']}/stream"]
+        lines += [f"#EXTINF:{length},{' '.join(scene_title(s).split())}", api.stream(s["id"])]
     return "\n".join(lines) + "\n"
 
 
 def play(who, shuffle=False, first=None):
-    api = Api()
+    api = connect()
     scenes, _ = api.scenes(who)
     if not scenes:
         raise StashError("There are no scenes to play")
@@ -171,10 +248,9 @@ def play(who, shuffle=False, first=None):
     # In files only you can read: arguments, and with them the key, would show in ps.
     with tempfile.TemporaryDirectory(prefix="doit-stash-", dir=os.environ.get("XDG_RUNTIME_DIR")) as tmp:
         with open(os.path.join(tmp, "scenes.m3u"), "w") as fh:
-            fh.write(playlist(api.server, scenes))
+            fh.write(playlist(api, scenes))
         with open(os.path.join(tmp, "mpv.conf"), "w") as fh:
-            if api.cfg["api_key"]:
-                fh.write(f'http-header-fields-append="ApiKey: {api.cfg["api_key"]}"\n')
+            fh.writelines(f'http-header-fields-append="{k}: {v}"\n' for k, v in api.headers().items())
         try:
             subprocess.run(["mpv", f"--include={tmp}/mpv.conf", f"--playlist={tmp}/scenes.m3u"],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
@@ -286,7 +362,7 @@ def labels(performers):
 
 class Mode:
     def __init__(self):
-        self.api = Api()
+        self.api = connect()
         self.lock = threading.RLock()   # views are drawn from several threads
         self.images = Images(self.api, self.draw)
         self.home = self.load()         # {"performers": […], "favorites": count}
@@ -345,16 +421,15 @@ class Mode:
                 return p["id"], label
         return None, None
 
-    def image(self, kind, item_id, url, missing):
+    def image(self, kind, item, missing):
         """The cached file, or None and it's put on the list to download."""
-        # Stash's stand-in for a performer without a picture says so in its URL
-        at = (url or "").find(f"/{kind}/")
-        if at < 0 or "default=true" in url:
+        path = item.get("image")
+        if not path:
             return None
-        dest = image_file(kind, item_id, url)
+        dest = image_file(f"{self.api.cfg['type']}-{kind}", item["id"], path)
         if os.path.exists(dest):
             return dest
-        missing.append((url[at:], dest))    # on the server from the config, whatever it calls itself
+        missing.append((path, dest))
         return None
 
     def home_items(self, missing):
@@ -370,10 +445,9 @@ class Mode:
             items.append(tile(FAVORITES, FAVORITES_LABEL, icon="starred"))
         for label, p in labels(self.home["performers"]).items():
             items.append(tile(p["id"], label, keywords=p.get("alias_list") or [],
-                              icon=self.image("performer", p["id"], p.get("image_path"), missing)
-                              or ""))     # no such icon: doit draws the initial
+                              icon=self.image("performer", p, missing) or ""))     # no such icon: doit draws the initial
         if not self.home["performers"]:
-            items += notice("No performers to show", f"None is tagged “{self.api.cfg['performer_tag']}”", "dialog-information")
+            items += notice("No performers to show", self.api.nobody(), "dialog-information")
         return items
 
     def scene_items(self, who, missing):
@@ -394,8 +468,7 @@ class Mode:
                      length(s["files"][0].get("duration")) if s.get("files") else ""]
             items.append({"id": f"scene:{s['id']}", "title": scene_title(s), "verb": "Play",
                           "subtitle": " · ".join(a for a in about if a), "keywords": names,
-                          "icon": self.image("scene", s["id"], (s.get("paths") or {}).get("screenshot"), missing)
-                          or "video-x-generic"})
+                          "icon": self.image("scene", s, missing) or "video-x-generic"})
         return items or notice("There are no scenes here", icon="dialog-information")
 
     def draw(self):
@@ -472,7 +545,7 @@ def main():
         try:
             Mode().run()
         except StashError as e:
-            print(json.dumps({"items": notice("Can't read the Stash config", str(e))}))
+            print(json.dumps({"items": notice("Can't read the config", str(e))}))
         except (BrokenPipeError, KeyboardInterrupt):
             pass
 

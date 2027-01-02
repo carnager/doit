@@ -360,11 +360,12 @@ instantly and refreshes in the background.
 
 ### stash
 
-Performers and scenes from a [Stash](https://github.com/stashapp/stash) server.
+Performers and scenes from a [Stash](https://github.com/stashapp/stash) or
+Waterfall server.
 Prefix `s `, or `stash --launch` for a wide window.
 
-- **The grid** has the performers tagged `Has Folder`, with *Favorite scenes*
-  as its first tile. Typing searches names and aliases.
+- **The grid** has the performers with a folder, with *Favorite scenes* as its
+  first tile. Typing searches names, and aliases in Stash.
 - **Enter** shuffle plays all scenes of a performer, or all your favorites, in
   mpv.
 - **Tab** lists the scenes instead, newest first. Enter plays one and goes on
@@ -378,10 +379,15 @@ binds {
 }
 ```
 
-Stash has no favorites for scenes, so they are the ones tagged `Favorite`. The
-mode only reads: it changes nothing in Stash, and plays aren't counted there.
+The mode only reads: it changes nothing on the server, and plays aren't counted
+there. The server goes into `~/.config/doit/stash.toml`. For Waterfall:
 
-The server goes into `~/.config/doit/stash.toml` (keep it `chmod 600`):
+```toml
+type = "waterfall"
+server = "http://localhost:8110"
+```
+
+For Stash, and then keep the file `chmod 600`:
 
 ```toml
 server = "http://localhost:9999"
@@ -389,6 +395,9 @@ api_key = "…"                   # Settings → Security, if Stash has a login
 performer_tag = "Has Folder"    # these two are the defaults
 favorite_tag = "Favorite"
 ```
+
+Stash has no favorites for scenes and doesn't know about folders, so there it
+goes by these tags.
 
 ### melody
 
